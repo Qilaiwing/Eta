@@ -64,7 +64,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * 关于页：仿 COUI demo「关于此示例」形态——Hero 卡（纯文字排版 + Canvas 光晕网格，无 logo 图）
- * + 无标题信息组（标题左 / 值右）+ 操作组。Eta 内容填充，检查更新/反馈/源代码指向 Qilaiwing/Eta，上游行外链 Mangi-11/Eta。
+ * + 无标题信息组（标题左 / 值右）+ 操作组。Eta 内容填充，检查更新/反馈/源代码指向 Qilaiwing/Eta，上游行外链 Mangi-11/Eta，致谢行外链 ZhengNan-dev/eta-flat（应用透视移植来源）。
  */
 @Composable
 internal fun AboutScreen(
@@ -173,6 +173,28 @@ internal fun AboutScreen(
                         }
                     },
                     onClick = { openUrl("https://github.com/Mangi-11/Eta") },
+                )
+                EtaDivider()
+                EtaNavItem(
+                    title = stringResource(R.string.ui_about_eta_flat_title),
+                    summary = stringResource(R.string.ui_about_eta_flat_summary),
+                    showChevron = false,
+                    trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            EtaItemValue(
+                                text = stringResource(R.string.ui_about_eta_flat_value),
+                                modifier = Modifier.widthIn(max = 162.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            EtaIcon(
+                                imageVector = EtaIcons.OpenInNew,
+                                contentDescription = stringResource(R.string.ui_about_eta_flat_title),
+                                tint = EtaTheme.colors.onSurfaceVariantSummary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    },
+                    onClick = { openUrl("https://github.com/ZhengNan-dev/eta-flat") },
                 )
                 EtaDivider()
                 EtaInfoItem(

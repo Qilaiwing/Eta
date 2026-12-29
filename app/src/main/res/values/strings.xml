@@ -387,6 +387,9 @@
   <string name="ui_about_package_title">Package</string>
   <string name="ui_about_upstream_title">Based on</string>
   <string name="ui_about_upstream_value">Eta by Mangi-11</string>
+  <string name="ui_about_eta_flat_title">Credits</string>
+  <string name="ui_about_eta_flat_summary">App Inspector ported from eta-flat</string>
+  <string name="ui_about_eta_flat_value">ZhengNan-dev/eta-flat</string>
   <string name="ui_about_license_title">License</string>
   <string name="ui_about_hero_tagline">Your on-device AI agent</string>
   <string name="ui_update_already_latest">Already on the latest version</string>

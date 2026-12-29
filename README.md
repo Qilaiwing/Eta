@@ -1,6 +1,6 @@
 # Eta
 
-> 本仓库为 Eta 的二次开发分叉（包名 `io.github.qilaiwing.eta`，UI 迁移至 COUI，并新增漫画、Pixiv、ComfyUI 生图、应用透视、微信消息渠道、空间等功能）。上游项目：[Mangi-11/Eta](https://github.com/Mangi-11/Eta)，已同步至上游 4.0.3。遵循 GPL-3.0。
+> 本仓库为 Eta 的二次开发分叉（包名 `io.github.qilaiwing.eta`，UI 迁移至 COUI，并新增漫画、Pixiv、ComfyUI 生图、应用透视、微信消息渠道、空间等功能）。上游项目：[Mangi-11/Eta](https://github.com/Mangi-11/Eta)，已同步至上游 4.0.3。应用透视功能移植自 [ZhengNan-dev/eta-flat](https://github.com/ZhengNan-dev/eta-flat)，在此致谢。遵循 GPL-3.0。
 
 **简体中文** | [English](README_EN.md)
 
@@ -134,6 +134,9 @@ AI 时代下，处理外部 PR 变得比以往更加困难：大量由 AI 生成
 </p>
 
 ## 参考与致谢
+
+- [Mangi-11/Eta](https://github.com/Mangi-11/Eta)：上游项目，本仓库为其二次开发分叉，已同步至上游 4.0.3。
+- [ZhengNan-dev/eta-flat](https://github.com/ZhengNan-dev/eta-flat)：应用透视（App Inspector）功能移植/改编自该项目（GPL-3.0），相关文件头保留了来源标注，在此致谢。
 
 - [Pi Coding Agent](https://github.com/earendil-works/pi)：Eta Agent Runtime 的核心参考，包括 Agent Loop、Tool Calling、steering 与 transcript 状态管理。
 - [OmniBot](https://github.com/omnimind-ai/OmniBot)：Android AI Agent 方向的参考项目。

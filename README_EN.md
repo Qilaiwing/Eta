@@ -1,5 +1,7 @@
 # Eta
 
+> This repository is a fork of Eta (package `io.github.qilaiwing.eta`, UI migrated to COUI, with added manga, Pixiv, ComfyUI image generation, App Inspector, WeChat channel, Spaces, and more). Upstream: [Mangi-11/Eta](https://github.com/Mangi-11/Eta), synced to upstream 4.0.3. The App Inspector feature is ported from [ZhengNan-dev/eta-flat](https://github.com/ZhengNan-dev/eta-flat) — thank you. Licensed under GPL-3.0.
+
 [简体中文](README.md) | **English**
 
 [![GitHub Stars](https://img.shields.io/github/stars/Mangi-11/Eta?logo=github&label=Stars&color=1677FF)](https://github.com/Mangi-11/Eta/stargazers)
@@ -134,6 +136,9 @@ For feature requests, bug reports, or contributions, feel free to share your ide
 </p>
 
 ## References and Acknowledgements
+
+- [Mangi-11/Eta](https://github.com/Mangi-11/Eta): the upstream project; this repository is a fork of it, synced to upstream 4.0.3.
+- [ZhengNan-dev/eta-flat](https://github.com/ZhengNan-dev/eta-flat): the App Inspector feature is ported/adapted from this project (GPL-3.0), with source attribution kept in the file headers — thank you.
 
 - [Pi Coding Agent](https://github.com/earendil-works/pi): the main reference for Eta's agent runtime, including the agent loop, tool calling, steering, and transcript state management.
 - [OmniBot](https://github.com/omnimind-ai/OmniBot): a reference project for AI agents on Android.

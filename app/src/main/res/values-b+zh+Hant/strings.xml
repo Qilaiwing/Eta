@@ -381,6 +381,9 @@
   <string name="ui_about_package_title">套件名稱</string>
   <string name="ui_about_upstream_title">上游專案</string>
   <string name="ui_about_upstream_value">Mangi-11/Eta</string>
+  <string name="ui_about_eta_flat_title">致謝</string>
+  <string name="ui_about_eta_flat_summary">應用透視移植自 eta-flat</string>
+  <string name="ui_about_eta_flat_value">ZhengNan-dev/eta-flat</string>
   <string name="ui_about_license_title">授權條款</string>
   <string name="ui_about_hero_tagline">你的隨身 AI 智能體</string>
   <string name="ui_update_already_latest">目前已是最新版本</string>

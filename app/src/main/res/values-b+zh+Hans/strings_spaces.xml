@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<resources>
+    <string name="space_title">空间</string>
+    <string name="space_tool_name">空间</string>
+    <string name="space_tool_description">创建与维护空间：Agent 生成的长期小应用/页面，状态自动持久化。</string>
+    <string name="space_list_empty_title">还没有空间</string>
+    <string name="space_list_empty_summary">让 Agent 为你做一个吧——计数器、清单、看板或计算器。空间会保存在这里，状态不会丢。</string>
+    <string name="space_add_example">添加示例空间</string>
+    <string name="space_example_title">示例计数器</string>
+    <string name="space_rename">重命名</string>
+    <string name="space_rename_hint">空间标题</string>
+    <string name="space_delete_title">删除这个空间？</string>
+    <string name="space_delete_message">空间及其保存的状态将被删除，无法恢复。</string>
+    <string name="space_continue_in_chat">在会话中继续修改</string>
+    <string name="space_fullscreen">全屏</string>
+    <string name="space_exit_fullscreen">退出全屏</string>
+    <string name="space_continue_prompt">请修改我的空间「%1$s」（space_id: %2$s）：</string>
+    <string name="space_not_found">这个空间已不存在。</string>
+    <string name="space_deleted">空间已删除</string>
+    <string name="space_updated_label">更新于 %1$s</string>
+    <string name="space_external_link_title">打开外部链接？</string>
+    <string name="space_external_link_message">此空间想在浏览器中打开以下链接：\n%1$s</string>
+    <string name="space_external_link_open">打开</string>
+    <string name="space_link_blocked">空间内已拦截此类链接。</string>
+    <string name="space_no_browser">没有可用的浏览器打开此链接。</string>
+    <string name="space_webview_restarted">渲染进程异常，空间视图已重启。</string>
+    <string name="space_state_save_failed">空间状态保存失败。</string>
+    <string name="space_load_error">这个空间加载失败。</string>
+    <string name="space_retry">重试</string>
+    <string name="trace_arg_space_create">创建空间</string>
+    <string name="trace_arg_space_update">更新空间</string>
+    <string name="trace_arg_space_list">查看空间列表</string>
+    <string name="trace_arg_space_get">读取空间</string>
+    <string name="trace_res_space_done">空间已保存</string>
+    <string name="space_card_created">空间已创建 · 点击打开</string>
+    <string name="space_card_updated">空间已更新 · 点击打开</string>
+    <string name="space_card_open">点击打开空间</string>
+    <string name="space_card_list">共 %1$d 个空间</string>
+    <string name="space_card_failed">空间操作失败</string>
+</resources>

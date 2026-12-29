@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="message_channels_title">Message channels</string>
+    <string name="message_channels_summary">Chat with Eta from other apps</string>
+    <string name="message_channels_footer">Messages sent through a channel pass through that platform\'s servers. Each channel keeps its own separate conversation in Eta, where you can review the full process.</string>
+    <string name="wechat_channel_title">WeChat</string>
+    <string name="wechat_channel_summary">Scan to log in and chat with Eta in WeChat</string>
+    <string name="wechat_status_not_logged_in">Not logged in</string>
+    <string name="wechat_status_logged_in">Logged in</string>
+    <string name="wechat_status_running">Running</string>
+    <string name="wechat_status_processing">Processing a message</string>
+    <string name="wechat_status_backoff">Network error, retrying</string>
+    <string name="wechat_status_stopped">Stopped</string>
+    <string name="wechat_token_expired">Login expired. Scan the QR code again to reconnect.</string>
+    <string name="wechat_login_title">Scan to log in</string>
+    <string name="wechat_login_hint">Open WeChat and scan this QR code to connect your account.</string>
+    <string name="wechat_login_waiting">Waiting for scan…</string>
+    <string name="wechat_login_scanned">Scanned. Confirm on your phone…</string>
+    <string name="wechat_login_need_verify_code">Enter the verification code shown in WeChat</string>
+    <string name="wechat_login_verify_code_hint">Verification code</string>
+    <string name="wechat_login_verify_code_submit">Submit</string>
+    <string name="wechat_login_expired">QR code expired. A new one is being generated…</string>
+    <string name="wechat_login_refresh">Refresh QR code</string>
+    <string name="wechat_login_failed">Could not get a QR code. Check your network and try again.</string>
+    <string name="wechat_login_link_fallback">QR code unavailable. Open this link in WeChat instead:</string>
+    <string name="wechat_account_title">Account</string>
+    <string name="wechat_account_bot_id">Bot ID</string>
+    <string name="wechat_account_user_id">Your WeChat ID</string>
+    <string name="wechat_enable_title">Enable WeChat channel</string>
+    <string name="wechat_enable_summary">Keeps a foreground service running to receive messages. Long polling uses little power while idle.</string>
+    <string name="wechat_allow_others_title">Reply to other people</string>
+    <string name="wechat_allow_others_summary">Off by default: only you (the scanned account) get replies. Turning this on lets anyone who messages the bot use Eta with your model and tools.</string>
+    <string name="wechat_logout">Log out</string>
+    <string name="wechat_logout_confirm_title">Log out of WeChat?</string>
+    <string name="wechat_logout_confirm_message">The channel will stop and the saved login will be deleted from this device. You can scan again at any time.</string>
+    <string name="wechat_notice_title">How it works</string>
+    <string name="wechat_notice_body">Messages travel through Tencent\'s servers. The bot cannot start a conversation: send it a message in WeChat first, and Eta will reply there. Each sender gets a separate conversation in Eta\'s chat list, marked as WeChat.</string>
+    <string name="wechat_fg_title">WeChat channel is running</string>
+    <string name="wechat_fg_text">Eta is listening for WeChat messages</string>
+    <string name="wechat_action_stop">Stop</string>
+    <string name="wechat_conversation_title">WeChat</string>
+    <string name="wechat_media_placeholder">[The user sent media (image/file/video/voice) in WeChat. Media download is not supported yet, so you cannot see its content. Reply based on the text, or ask the user to describe it.]</string>
+    <string name="wechat_reply_no_model">Eta has no model configured yet. Open Eta and set up a model first.</string>
+    <string name="wechat_reply_empty">(Eta produced no reply.)</string>
+    <string name="wechat_reply_failed">Eta could not process this message. Please try again later.</string>
+    <string name="wechat_send_failed">Failed to send the reply to WeChat.</string>
+</resources>

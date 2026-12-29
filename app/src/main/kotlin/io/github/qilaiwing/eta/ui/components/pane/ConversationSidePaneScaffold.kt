@@ -1,0 +1,382 @@
+package io.github.qilaiwing.eta.ui.components.pane
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.AnchoredDraggableDefaults
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.anchoredDraggable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.fastCoerceIn
+import androidx.compose.ui.util.fastRoundToInt
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
+import io.github.qilaiwing.eta.R
+import io.github.qilaiwing.eta.ui.app.LocalHorizontalCutoutSides
+import io.github.qilaiwing.eta.ui.app.LocalPlatformDensity
+import io.github.qilaiwing.eta.ui.layout.DockedConversationPaneMinWidth
+import io.github.qilaiwing.eta.ui.model.ConversationPaneUiState
+import io.github.qilaiwing.eta.ui.model.ConversationSummaryUi
+import java.util.TimeZone
+import kotlinx.coroutines.launch
+import io.github.qilaiwing.eta.ui.coui.EtaTheme
+
+private object ConversationPaneMetrics {
+    val PaneMaxWidth = 340.dp
+    val PaneWidthFraction = 0.84f
+    val DockedPaneMinWidth = 280.dp
+    val DockedPaneMaxWidth = 320.dp
+    const val DockedPaneWidthFraction = 0.28f
+    val DockedDividerWidth = 1.dp
+    const val DockedDividerMaxAlpha = 0.65f
+    const val DockedDampingRatio = 0.94f
+    const val DockedStiffness = 380f
+    const val ChatScrimAlpha = 0.16f
+    const val ChatScrimDarkAlpha = 0.34f
+}
+
+@Composable
+fun ConversationSidePaneScaffold(
+    state: ConversationPaneUiState,
+    paneState: ConversationPaneState,
+    backHandlerEnabled: Boolean,
+    onSearchChange: (String) -> Unit,
+    onConversationSelected: (String) -> Unit,
+    onConversationTogglePin: (ConversationSummaryUi) -> Unit,
+    onConversationRename: (ConversationSummaryUi) -> Unit,
+    onConversationExport: (ConversationSummaryUi) -> Unit,
+    onConversationCopyId: (ConversationSummaryUi) -> Unit = {},
+    onConversationDelete: (ConversationSummaryUi) -> Unit,
+    onConversationsDelete: (List<ConversationSummaryUi>, () -> Unit) -> Unit = { _, _ -> },
+    onCreateProject: () -> Unit = {},
+    onProjectNewConversation: (String) -> Unit = {},
+    onProjectEdit: (String) -> Unit = {},
+    onProjectDelete: (String) -> Unit = {},
+    onOpenWorkspaceFiles: () -> Unit = {},
+    onOpenTerminal: () -> Unit = {},
+    onConversationMoveToProject: (ConversationSummaryUi) -> Unit = {},
+    onConversationRemoveFromProject: (ConversationSummaryUi) -> Unit = {},
+    onConversationsMoveToProject: (List<ConversationSummaryUi>, () -> Unit) -> Unit = { _, _ -> },
+    onOpenSettings: () -> Unit,
+    onOpenModelProviders: () -> Unit,
+    onOpenScheduledTasks: () -> Unit = {},
+    onOpenSpaces: () -> Unit = {},
+    onOpenPermissions: () -> Unit,
+    modifier: Modifier = Modifier,
+    hasPermissionAttention: Boolean = false,
+    dockedExpanded: Boolean = true,
+    onToggleDocked: (() -> Unit)? = null,
+    nowMillis: Long = System.currentTimeMillis(),
+    timeZone: TimeZone = TimeZone.getDefault(),
+    content: @Composable () -> Unit,
+) {
+    // 直接观察当前场景生命周期状态本身，需在进入 CREATED/STOPPED 时仍能收到变更，故不使用 collectAsStateWithLifecycle。
+    val sceneLifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val navigationEventState = rememberNavigationEventState(NavigationEventInfo.None)
+    val parentHorizontalCutoutSides = LocalHorizontalCutoutSides.current
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+            val density = LocalDensity.current
+            val platformDensity = LocalPlatformDensity.current ?: density
+            val isDocked = with(platformDensity) { constraints.maxWidth.toDp() } >= DockedConversationPaneMinWidth
+            val paneWidth = if (isDocked) {
+                (maxWidth * ConversationPaneMetrics.DockedPaneWidthFraction)
+                    .coerceIn(ConversationPaneMetrics.DockedPaneMinWidth, ConversationPaneMetrics.DockedPaneMaxWidth)
+            } else {
+                minOf(maxWidth * ConversationPaneMetrics.PaneWidthFraction, ConversationPaneMetrics.PaneMaxWidth)
+            }
+            val paneWidthPx = with(density) { paneWidth.toPx() }
+            // 停靠动画进度仅在布局/绘制阶段逐帧读取；组合层只观察离散展开态，避免聊天树在伸缩期间逐帧重组。
+            val dockedProgressState = animateFloatAsState(
+                targetValue = if (dockedExpanded) 1f else 0f,
+                animationSpec = spring(
+                    dampingRatio = ConversationPaneMetrics.DockedDampingRatio,
+                    stiffness = ConversationPaneMetrics.DockedStiffness,
+                ),
+                label = "DockedConversationPaneProgress",
+            )
+            val flingBehavior = AnchoredDraggableDefaults.flingBehavior(
+                state = paneState.dragState,
+                positionalThreshold = { distance ->
+                    distance * ConversationPaneState.SettlePositionThresholdFraction
+                },
+                animationSpec = paneState.settleAnimation,
+            )
+            val currentOnToggleDocked by rememberUpdatedState(onToggleDocked)
+            val isDrawerRevealed by remember(paneState) {
+                derivedStateOf { paneState.isRevealed }
+            }
+            val isDrawerOpen by remember(paneState) {
+                derivedStateOf { paneState.isOpen }
+            }
+            val isDockedRevealed by remember(isDocked, paneWidthPx) {
+                derivedStateOf {
+                    isDocked && (paneWidthPx * dockedProgressState.value.fastCoerceIn(0f, 1f)) > 1f
+                }
+            }
+            val isPanelRevealed = if (isDocked) isDockedRevealed else isDrawerRevealed
+            // 聊天区焦点/语义拦截与点击遮罩延后到抽屉展开落定（关闭时保持到收过半程）：
+            // 展开首帧翻转会触发聊天树重组+无障碍树重建，正是展开卡一下的来源之一；
+            // 返回拦截与收键盘仍按 isDrawerRevealed 即时生效，不受此延后影响。
+            val blockChatForDrawer by remember(paneState, isDocked, paneWidthPx) {
+                derivedStateOf {
+                    if (isDocked || paneWidthPx <= 0f) {
+                        false
+                    } else {
+                        val offset = paneState.offset
+                        if (offset.isNaN()) {
+                            paneState.isOpen
+                        } else if (paneState.isOpen) {
+                            offset >= paneWidthPx - 1f
+                        } else {
+                            offset > paneWidthPx * 0.5f
+                        }
+                    }
+                }
+            }
+            // 窄屏抽屉关闭期间冻结面板状态：流式输出等会话列表更新不再让离屏面板
+            // 逐帧重组+backdrop 重录制；展开时同步最新状态，打开看到的仍是实时列表。
+            var frozenPanelState by remember { mutableStateOf(state) }
+            SideEffect {
+                if (isDocked || isDrawerRevealed) {
+                    frozenPanelState = state
+                }
+            }
+            val panelState = if (isDocked || isDrawerRevealed) state else frozenPanelState
+            val panelListState = rememberLazyListState()
+            val scope = rememberCoroutineScope()
+            val focusManager = LocalFocusManager.current
+            val keyboard = LocalSoftwareKeyboardController.current
+            val closePane: () -> Unit = {
+                if (isDocked) {
+                    currentOnToggleDocked?.invoke()
+                } else {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                    scope.launch { paneState.close() }
+                }
+            }
+
+            SideEffect {
+                paneState.updatePaneWidth(paneWidthPx)
+            }
+
+            LaunchedEffect(isDocked) {
+                if (isDocked) {
+                    // 切入平板停靠模式时静默对齐抽屉锚点，不清理焦点也不收起输入法，保证旋回窄屏时状态衔接一致。
+                    paneState.snapTo(paneState.isOpen)
+                }
+            }
+
+            LaunchedEffect(isDocked, isDrawerRevealed, isDrawerOpen) {
+                if (!isDocked && isDrawerRevealed) {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                }
+            }
+
+            // NavDisplay 的退出条目在转场期间仍会保留组合；仅允许已稳定显示的窄屏抽屉
+            // 处理侧栏返回，停靠分栏模式下不拦截系统返回键。
+            NavigationBackHandler(
+                state = navigationEventState,
+                isBackEnabled = !isDocked && isDrawerRevealed &&
+                    backHandlerEnabled &&
+                    sceneLifecycleState == Lifecycle.State.RESUMED,
+                onBackCompleted = closePane,
+            )
+
+            val dividerBaseColor = EtaTheme.colors.dividerLine
+            val chatCanvasColor = EtaTheme.colors.surface
+            val isDark = chatCanvasColor.luminance() < 0.5f
+            val contentHorizontalCutoutSides = if (isDockedRevealed) {
+                WindowInsetsSides.End
+            } else {
+                parentHorizontalCutoutSides
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .background(conversationPaneContainerColor())
+                    // 仅窄屏抽屉启用全容器横向拖拽；停靠分栏模式放行主舞台内的代码块与表格横向滚动手势。
+                    .anchoredDraggable(
+                        state = paneState.dragState,
+                        reverseDirection = false,
+                        orientation = Orientation.Horizontal,
+                        enabled = !isDocked && backHandlerEnabled && sceneLifecycleState == Lifecycle.State.RESUMED,
+                        flingBehavior = flingBehavior,
+                    ),
+                contentAlignment = AbsoluteAlignment.TopLeft,
+            ) {
+                // 窄屏下两个槽位按同一位移推移；平板停靠模式下右侧主舞台随侧栏伸缩实时重测宽度并排重排。
+                Layout(
+                    modifier = Modifier.fillMaxSize(),
+                    content = {
+                        ConversationPanePanel(
+                            state = panelState,
+                            width = paneWidth,
+                            listState = panelListState,
+                            isRevealed = isPanelRevealed,
+                            hasPermissionAttention = hasPermissionAttention,
+                            onSearchChange = onSearchChange,
+                            onConversationSelected = onConversationSelected,
+                            onConversationTogglePin = onConversationTogglePin,
+                            onConversationRename = onConversationRename,
+                            onConversationExport = onConversationExport,
+                            onConversationCopyId = onConversationCopyId,
+                            onConversationDelete = onConversationDelete,
+                            onConversationsDelete = onConversationsDelete,
+                            onCreateProject = onCreateProject,
+                            onProjectNewConversation = onProjectNewConversation,
+                            onProjectEdit = onProjectEdit,
+                            onProjectDelete = onProjectDelete,
+                            onOpenWorkspaceFiles = onOpenWorkspaceFiles,
+                            onOpenTerminal = onOpenTerminal,
+                            onConversationMoveToProject = onConversationMoveToProject,
+                            onConversationRemoveFromProject = onConversationRemoveFromProject,
+                            onConversationsMoveToProject = onConversationsMoveToProject,
+                            onOpenSettings = onOpenSettings,
+                            onOpenModelProviders = onOpenModelProviders,
+                            onOpenScheduledTasks = onOpenScheduledTasks,
+                            onOpenSpaces = onOpenSpaces,
+                            onOpenPermissions = onOpenPermissions,
+                            onRequestCloseDrawer = {
+                                if (!isDocked) closePane()
+                            },
+                            showEdgeBorder = !isDocked,
+                            nowMillis = nowMillis,
+                            timeZone = timeZone,
+                            modifier = Modifier
+                                .focusProperties { onEnter = { if (!isPanelRevealed) cancelFocusChange() } }
+                                .focusGroup()
+                                .then(if (!isPanelRevealed) Modifier.clearAndSetSemantics {} else Modifier),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .drawWithContent {
+                                    drawContent()
+                                    if (isDocked) {
+                                        val progress = dockedProgressState.value.fastCoerceIn(0f, 1f)
+                                        val offsetPx = paneWidthPx * progress
+                                        if (offsetPx > 1f) {
+                                            drawRect(
+                                                color = dividerBaseColor.copy(
+                                                    alpha = ConversationPaneMetrics.DockedDividerMaxAlpha * progress,
+                                                ),
+                                                topLeft = Offset.Zero,
+                                                size = Size(ConversationPaneMetrics.DockedDividerWidth.toPx(), size.height),
+                                            )
+                                        }
+                                    } else {
+                                        val progress = conversationPaneMotion(paneState.offset, paneWidthPx).progress
+                                        val scrimAlpha = if (isDark) {
+                                            ConversationPaneMetrics.ChatScrimDarkAlpha
+                                        } else {
+                                            ConversationPaneMetrics.ChatScrimAlpha
+                                        }
+                                        drawRect(Color.Black, alpha = scrimAlpha * progress)
+                                    }
+                                }
+                                .background(chatCanvasColor),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .focusProperties {
+                                        onEnter = { if (blockChatForDrawer) cancelFocusChange() }
+                                    }
+                                    .focusGroup()
+                                    .then(if (blockChatForDrawer) Modifier.clearAndSetSemantics {} else Modifier),
+                            ) {
+                                CompositionLocalProvider(
+                                    LocalHorizontalCutoutSides provides contentHorizontalCutoutSides,
+                                ) {
+                                    content()
+                                }
+                            }
+                            if (blockChatForDrawer) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clickable(
+                                            interactionSource = null,
+                                            indication = null,
+                                            onClickLabel = stringResource(R.string.action_close),
+                                            onClick = closePane,
+                                        ),
+                                )
+                            }
+                        }
+                    },
+                ) { measurables, constraints ->
+                    val panelWidthInt = paneWidthPx.fastRoundToInt().coerceAtLeast(1)
+                    val panel = measurables[0].measure(
+                        Constraints.fixed(panelWidthInt, constraints.maxHeight),
+                    )
+                    if (isDocked) {
+                        val progress = dockedProgressState.value.fastCoerceIn(0f, 1f)
+                        val offsetPx = (panelWidthInt * progress).fastRoundToInt().coerceIn(0, constraints.maxWidth)
+                        val pageWidth = (constraints.maxWidth - offsetPx).coerceAtLeast(1)
+                        val page = measurables[1].measure(
+                            Constraints.fixed(pageWidth, constraints.maxHeight),
+                        )
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            // 物理左侧固定为会话栏，主舞台从 offsetPx 起按剩余宽度并排重排。
+                            panel.placeWithLayer(offsetPx - panel.width, 0)
+                            page.placeWithLayer(offsetPx, 0)
+                        }
+                    } else {
+                        val page = measurables[1].measure(
+                            Constraints.fixed(constraints.maxWidth, constraints.maxHeight),
+                        )
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            // 物理左侧是会话区；不随 RTL 改变两个槽位的关系。
+                            val motion = conversationPaneMotion(paneState.offset, paneWidthPx)
+                            val offset = motion.foregroundOffset.fastRoundToInt()
+                            panel.placeWithLayer(offset - panel.width, 0)
+                            page.placeWithLayer(offset, 0)
+                        }
+                    }
+                }
+            }
+    }
+}

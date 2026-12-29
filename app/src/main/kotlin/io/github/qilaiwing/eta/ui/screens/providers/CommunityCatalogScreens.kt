@@ -1,0 +1,526 @@
+package io.github.qilaiwing.eta.ui.screens.providers
+
+import io.github.qilaiwing.eta.ui.coui.EtaIcons
+import io.github.qilaiwing.eta.ui.components.EtaTopBarTextButton
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import io.github.qilaiwing.eta.R
+import io.github.qilaiwing.eta.data.model.ApiProtocol
+import io.github.qilaiwing.eta.data.model.ReasoningEffort
+import io.github.qilaiwing.eta.data.provider.CommunityCatalog
+import io.github.qilaiwing.eta.data.provider.CommunityCatalogModel
+import io.github.qilaiwing.eta.data.provider.CommunityCatalogProvider
+import io.github.qilaiwing.eta.data.provider.CommunityCatalogSource
+import com.itos.coui.layout.Item
+import com.itos.coui.theme.CouiTheme
+import io.github.qilaiwing.eta.ui.state.CommunityCatalogStore
+import io.github.qilaiwing.eta.ui.components.EtaChipTabItem
+import io.github.qilaiwing.eta.ui.components.EtaChipTabRow
+import io.github.qilaiwing.eta.ui.components.ListEmptyState
+import io.github.qilaiwing.eta.ui.components.PreferenceGroupItem
+import io.github.qilaiwing.eta.ui.components.ScaffoldPage
+import io.github.qilaiwing.eta.ui.components.SettingsSearchField
+import io.github.qilaiwing.eta.ui.components.TopBarActionButton
+import io.github.qilaiwing.eta.ui.coui.EtaCheckbox
+import io.github.qilaiwing.eta.ui.coui.EtaInfoItem
+import io.github.qilaiwing.eta.ui.coui.EtaItemSummary
+import io.github.qilaiwing.eta.ui.coui.EtaItemTitle
+import io.github.qilaiwing.eta.ui.coui.EtaLoadingIndicator
+import io.github.qilaiwing.eta.ui.coui.EtaNavItem
+import io.github.qilaiwing.eta.ui.coui.EtaText
+import io.github.qilaiwing.eta.ui.coui.EtaTheme
+import io.github.qilaiwing.eta.ui.model.formatCompactTokenCount
+import io.github.qilaiwing.eta.ui.navigation.AppRoute
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+
+@Composable
+internal fun CommunityCatalogScreen(
+    store: CommunityCatalogStore,
+    onNavigate: (AppRoute) -> Unit,
+    onBack: () -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val catalog = store.catalog
+    val providers = remember(catalog, query) {
+        val term = query.trim()
+        catalog?.providers.orEmpty().filter { provider ->
+            term.isEmpty() ||
+                provider.name.contains(term, ignoreCase = true) ||
+                provider.id.contains(term, ignoreCase = true) ||
+                provider.baseUrl.contains(term, ignoreCase = true) ||
+                provider.availableProtocols.any { protocol ->
+                    protocol.displayName.contains(term, ignoreCase = true) ||
+                        protocol.shortLabel.contains(term, ignoreCase = true)
+                }
+        }
+    }
+
+    LaunchedEffect(Unit) { store.openCatalog() }
+
+    ScaffoldPage(
+        title = stringResource(R.string.catalog_i18n_title),
+        onBack = onBack,
+        actions = {
+            TopBarActionButton(
+                icon = EtaIcons.Refresh,
+                contentDescription = stringResource(R.string.catalog_i18n_refresh),
+                enabled = !store.loading && !store.refreshing,
+                onClick = store::refresh,
+            )
+        },
+    ) {
+        item(key = "search") {
+            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                SettingsSearchField(
+                    label = stringResource(R.string.catalog_i18n_search_providers),
+                    value = query,
+                    onChange = { query = it },
+                )
+            }
+        }
+
+        item(key = "catalog_status") {
+            ProviderSection(title = stringResource(R.string.catalog_i18n_status_section)) {
+                EtaInfoItem(
+                    title = stringResource(R.string.catalog_i18n_community_title),
+                    summary = stringResource(R.string.catalog_i18n_community_privacy),
+                )
+                EtaInfoItem(
+                    title = stringResource(R.string.catalog_i18n_candidate_title),
+                    summary = stringResource(R.string.catalog_i18n_candidate_summary),
+                )
+                EtaInfoItem(
+                    title = catalog?.sourceLabel() ?: stringResource(
+                        if (store.loading) R.string.catalog_i18n_loading_local else R.string.catalog_i18n_unavailable,
+                    ),
+                    summary = catalog?.let { catalogSummary(it) },
+                )
+                if (store.refreshing) {
+                    EtaInfoItem(title = stringResource(R.string.catalog_i18n_updating_online))
+                }
+                store.refreshError?.let { error ->
+                    EtaInfoItem(
+                        title = stringResource(R.string.catalog_i18n_update_failed),
+                        summary = if (catalog != null) {
+                            stringResource(R.string.catalog_i18n_update_failed_fallback, error)
+                        } else {
+                            error
+                        },
+                    )
+                }
+                if (store.loadError && catalog == null) {
+                    EtaInfoItem(
+                        title = stringResource(R.string.catalog_i18n_local_load_failed),
+                        summary = stringResource(R.string.catalog_i18n_local_load_failed_summary),
+                    )
+                }
+            }
+        }
+
+        item(key = "results_title") {
+            EtaText(
+                text = stringResource(R.string.catalog_i18n_importable_providers, providers.size),
+                style = EtaTheme.textStyles.subtitle,
+                color = EtaTheme.colors.onSurface,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+        }
+        if (catalog == null && store.loading) {
+            item(key = "loading") { CatalogLoadingState() }
+        } else if (providers.isEmpty()) {
+            item(key = "empty") {
+                ListEmptyState(
+                    title = stringResource(
+                        if (catalog == null) R.string.catalog_i18n_empty_no_catalog else R.string.catalog_i18n_empty_no_match,
+                    ),
+                    summary = stringResource(
+                        if (catalog == null) R.string.catalog_i18n_empty_no_catalog_summary else R.string.catalog_i18n_empty_no_match_summary,
+                    ),
+                    imageVector = if (catalog == null) EtaIcons.NoNetwork1 else EtaIcons.ErrorCorrection,
+                )
+            }
+        } else {
+            itemsIndexed(providers, key = { _, provider -> "provider:${provider.id}" }, contentType = { _, _ -> "provider" }) { index, provider ->
+                PreferenceGroupItem(
+                    isFirst = index == 0,
+                    isLast = index == providers.lastIndex,
+                ) {
+                    val modelsCountText = pluralStringResource(
+                        R.plurals.catalog_i18n_importable_models_count,
+                        provider.models.size,
+                        provider.models.size,
+                    )
+                    val protocolsLabel = provider.availableProtocols.joinToString(" / ") { it.shortLabel }
+                    EtaNavItem(
+                        title = provider.name,
+                        summary = "${provider.baseUrl}\n$protocolsLabel · $modelsCountText",
+                        onClick = { onNavigate(AppRoute.CommunityCatalogProvider(provider.id)) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CommunityCatalogProviderScreen(
+    catalogId: String,
+    store: CommunityCatalogStore,
+    onImported: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var query by rememberSaveable(catalogId) { mutableStateOf("") }
+    var selectedProtocolWire by rememberSaveable(catalogId) { mutableStateOf<String?>(null) }
+    var selectedIds by rememberSaveable(catalogId) { mutableStateOf(arrayListOf<String>()) }
+    var importErrorRes by remember { mutableStateOf<Int?>(null) }
+    var importInFlight by remember { mutableStateOf(false) }
+    var selection by remember(catalogId) { mutableStateOf<CommunityCatalogProvider?>(null) }
+    val provider = selection ?: store.catalog?.providers?.firstOrNull { it.id == catalogId }
+    val availableProtocols = remember(provider) { provider?.availableProtocols.orEmpty() }
+    val selectedProtocol = remember(selectedProtocolWire, availableProtocols) {
+        ApiProtocol.fromWire(selectedProtocolWire)?.takeIf { it in availableProtocols }
+    }
+    val protocolCounts = remember(provider) {
+        if (provider == null) {
+            emptyMap()
+        } else {
+            provider.models.groupingBy { it.effectiveProtocol(provider.protocol) }.eachCount()
+        }
+    }
+    val filteredModels = remember(provider, query, selectedProtocol) {
+        val term = query.trim()
+        provider?.let { current ->
+            current.models.filter { model ->
+                (selectedProtocol == null || model.effectiveProtocol(current.protocol) == selectedProtocol) &&
+                    (
+                        term.isEmpty() ||
+                            model.displayName.contains(term, ignoreCase = true) ||
+                            model.modelId.contains(term, ignoreCase = true)
+                        )
+            }
+        }.orEmpty()
+    }
+
+    LaunchedEffect(catalogId) { store.ensureLoaded() }
+    LaunchedEffect(provider) {
+        if (selection == null && provider != null) selection = provider
+    }
+    val canImport = provider != null && selectedIds.isNotEmpty() && !importInFlight && !store.importing
+    val onImport: () -> Unit = {
+        val chosen = provider
+        if (chosen != null && !importInFlight) {
+            importInFlight = true
+            importErrorRes = null
+            scope.launch {
+                try {
+                    val addedId = store.importProvider(chosen, selectedIds.toSet())
+                    onImported(addedId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IllegalArgumentException) {
+                    importErrorRes = R.string.catalog_i18n_selection_expired
+                } catch (_: Throwable) {
+                    importErrorRes = R.string.catalog_i18n_save_provider_failed
+                } finally {
+                    importInFlight = false
+                }
+            }
+        }
+    }
+
+    ScaffoldPage(
+        title = provider?.name ?: stringResource(R.string.catalog_i18n_select_models),
+        onBack = onBack,
+        actions = {
+            EtaTopBarTextButton(
+                text = stringResource(R.string.catalog_i18n_import_count, selectedIds.size),
+                enabled = canImport,
+                primary = true,
+                onClick = onImport,
+            )
+        },
+    ) {
+        if (provider == null) {
+            item(key = "missing") {
+                if (store.loading) {
+                    CatalogLoadingState()
+                } else {
+                    ListEmptyState(
+                        title = stringResource(R.string.catalog_i18n_provider_not_found),
+                        summary = stringResource(R.string.catalog_i18n_provider_not_found_summary),
+                    )
+                }
+            }
+            return@ScaffoldPage
+        }
+
+        item(key = "provider") {
+            ProviderSection(title = stringResource(R.string.catalog_i18n_provider_section)) {
+                EtaInfoItem(title = stringResource(R.string.catalog_i18n_field_name), summary = provider.name)
+                val overrideProtocols = availableProtocols.filter { it != provider.protocol }
+                val protocolSummary = if (overrideProtocols.isEmpty()) {
+                    provider.protocol.displayName
+                } else {
+                    stringResource(
+                        R.string.catalog_i18n_protocol_mixed,
+                        provider.protocol.displayName,
+                        overrideProtocols.joinToString(" / ") { it.shortLabel },
+                    )
+                }
+                EtaInfoItem(title = stringResource(R.string.provider_i18n_api_protocol), summary = protocolSummary)
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    EtaText(
+                        text = "Base URL",
+                        fontSize = EtaTheme.textStyles.headline1.fontSize,
+                        fontWeight = FontWeight.Medium,
+                        color = EtaTheme.colors.onSurface,
+                    )
+                    SelectionContainer {
+                        EtaText(
+                            text = provider.baseUrl,
+                            style = EtaTheme.textStyles.body2,
+                            color = EtaTheme.colors.onSurfaceVariantSummary,
+                            softWrap = true,
+                        )
+                    }
+                }
+            }
+        }
+        importErrorRes?.let { errorRes ->
+            item(key = "import_error") {
+                EtaText(
+                    text = stringResource(errorRes),
+                    style = EtaTheme.textStyles.body2,
+                    color = EtaTheme.colors.error,
+                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 4.dp),
+                )
+            }
+        }
+        item(key = "model_search") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 8.dp),
+            ) {
+                SettingsSearchField(
+                    label = stringResource(R.string.catalog_i18n_search_models),
+                    value = query,
+                    onChange = { query = it },
+                )
+            }
+        }
+        if (availableProtocols.size > 1) {
+            item(key = "protocol_filters") {
+                val filterItems = buildList {
+                    add(
+                        EtaChipTabItem(
+                            key = "__all__",
+                            label = stringResource(R.string.catalog_i18n_filter_all, provider.models.size),
+                        ),
+                    )
+                    availableProtocols.forEach { protocol ->
+                        val count = protocolCounts[protocol] ?: 0
+                        add(
+                            EtaChipTabItem(
+                                key = protocol.wireId,
+                                label = "${protocol.shortLabel} ($count)",
+                            ),
+                        )
+                    }
+                }
+                EtaChipTabRow(
+                    items = filterItems,
+                    selectedKey = selectedProtocol?.wireId ?: "__all__",
+                    onSelectedKeyChange = { key ->
+                        selectedProtocolWire = (key as? String)?.takeIf { it != "__all__" }
+                    },
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+        }
+        item(key = "models_title") {
+            val visibleIds = remember(filteredModels) { filteredModels.mapTo(mutableSetOf()) { it.modelId } }
+            val allVisibleSelected = visibleIds.isNotEmpty() && selectedIds.containsAll(visibleIds)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                EtaText(
+                    text = if (selectedIds.isEmpty()) {
+                        stringResource(R.string.catalog_i18n_models_count, filteredModels.size)
+                    } else {
+                        stringResource(R.string.catalog_i18n_models_selected, selectedIds.size, provider.models.size)
+                    },
+                    style = EtaTheme.textStyles.subtitle,
+                    color = EtaTheme.colors.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                if (filteredModels.isNotEmpty()) {
+                    EtaText(
+                        text = stringResource(
+                            if (allVisibleSelected) R.string.page_select_none_ba20eb else R.string.page_select_all_3e44b2,
+                        ),
+                        style = EtaTheme.textStyles.subtitle,
+                        color = if (!store.importing) {
+                            EtaTheme.colors.primary
+                        } else {
+                            EtaTheme.colors.disabledOnSecondaryVariant
+                        },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !store.importing) {
+                                selectedIds = if (allVisibleSelected) {
+                                    ArrayList(selectedIds.filterNot { it in visibleIds })
+                                } else {
+                                    ArrayList((selectedIds + visibleIds).distinct())
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+        if (filteredModels.isEmpty()) {
+            item(key = "empty_models") {
+                ListEmptyState(title = stringResource(R.string.catalog_i18n_no_matching_models))
+            }
+        } else {
+            itemsIndexed(filteredModels, key = { _, model -> "model:${model.modelId}" }, contentType = { _, _ -> "model" }) { index, model ->
+                PreferenceGroupItem(
+                    isFirst = index == 0,
+                    isLast = index == filteredModels.lastIndex,
+                ) {
+                    val contextLabel = stringResource(
+                        R.string.catalog_i18n_context_tokens,
+                        formatCompactTokenCount(model.contextWindow),
+                    )
+                    val reasoningSummary = catalogReasoningSummary(model)
+                    val summaryText = buildString {
+                        append(model.modelId)
+                        model.protocolOverride?.let { append(" · "); append(it.shortLabel) }
+                        append(" · ")
+                        append(contextLabel)
+                        reasoningSummary?.let { append(" · "); append(it) }
+                        model.releaseDate?.let { append(" · "); append(it) }
+                    }
+                    val toggle: (Boolean) -> Unit = { checked ->
+                        selectedIds = if (checked) {
+                            ArrayList(selectedIds + model.modelId)
+                        } else {
+                            ArrayList(selectedIds.filterNot { it == model.modelId })
+                        }
+                    }
+                    Item(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !store.importing,
+                        title = { EtaItemTitle(text = model.displayName, enabled = !store.importing) },
+                        summary = {
+                            EtaItemSummary(
+                                text = summaryText,
+                                enabled = !store.importing,
+                                color = EtaTheme.colors.onSurfaceVariantSummary,
+                            )
+                        },
+                        trailing = {
+                            EtaCheckbox(
+                                checked = model.modelId in selectedIds,
+                                onCheckedChange = toggle,
+                                enabled = !store.importing,
+                            )
+                        },
+                        onClick = { if (!store.importing) toggle(model.modelId !in selectedIds) },
+                        dark = CouiTheme.isDark,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun catalogReasoningSummary(model: CommunityCatalogModel): String? {
+    if (!model.reasoning) return null
+    val capabilities = model.reasoningCapabilities
+        ?: return stringResource(R.string.catalog_i18n_reasoning_supported)
+    if (capabilities.supportedEfforts.isNotEmpty()) {
+        val labels = buildList {
+            if (capabilities.canDisable && !capabilities.mandatory) {
+                add(ReasoningEffort.OFF.displayName)
+            }
+            capabilities.supportedEfforts.forEach { add(it.displayName) }
+        }
+        return stringResource(R.string.catalog_i18n_reasoning_efforts, labels.joinToString("/"))
+    }
+    return stringResource(
+        if (capabilities.canDisable && !capabilities.mandatory) {
+            R.string.catalog_i18n_reasoning_toggle
+        } else {
+            R.string.catalog_i18n_reasoning_always_on
+        },
+    )
+}
+
+@Composable
+private fun CatalogLoadingState() {
+    Box(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 40.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        EtaLoadingIndicator(size = 28.dp)
+    }
+}
+
+@Composable
+private fun CommunityCatalog.sourceLabel(): String = stringResource(
+    when (source) {
+        CommunityCatalogSource.SNAPSHOT -> R.string.catalog_i18n_source_snapshot
+        CommunityCatalogSource.CACHE -> R.string.catalog_i18n_source_cache
+        CommunityCatalogSource.ONLINE -> R.string.catalog_i18n_source_online
+    },
+)
+
+@Composable
+private fun catalogSummary(catalog: CommunityCatalog): String {
+    val updated = catalog.fetchedAt?.let { timestamp ->
+        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(timestamp))
+    }
+    val providersCount = pluralStringResource(
+        R.plurals.catalog_i18n_providers_count,
+        catalog.providers.size,
+        catalog.providers.size,
+    )
+    val updatedLabel = updated?.let { stringResource(R.string.catalog_i18n_updated_at, it) }
+    return listOfNotNull(providersCount, updatedLabel).joinToString(" · ")
+}

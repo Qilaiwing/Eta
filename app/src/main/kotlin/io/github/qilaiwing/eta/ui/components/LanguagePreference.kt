@@ -1,0 +1,81 @@
+package io.github.qilaiwing.eta.ui.components
+
+import android.os.LocaleList
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.itos.coui.icons.CouiIcons
+import io.github.qilaiwing.eta.R
+import io.github.qilaiwing.eta.data.repository.LanguageSettingsRepository
+import io.github.qilaiwing.eta.ui.coui.EtaDropdownItem
+import io.github.qilaiwing.eta.ui.coui.EtaDropdownPreference
+import io.github.qilaiwing.eta.ui.coui.EtaIconCategory
+
+@Composable
+internal fun LanguagePreference(
+    summary: String? = null,
+    startAction: (@Composable () -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val repository = remember(context.applicationContext) {
+        LanguageSettingsRepository(context.applicationContext)
+    }
+    var selectedLocale by remember(repository, configuration) {
+        mutableStateOf(repository.selectedLocale())
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, repository) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                selectedLocale = repository.selectedLocale()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val locales = remember(repository) {
+        repository.supportedLocales.sortedBy { it.getDisplayName(it).lowercase(it) }
+    }
+    val systemLabel = stringResource(R.string.settings_language_system)
+    val labels = remember(locales, systemLabel) {
+        listOf(systemLabel) + locales.map { locale ->
+            locale.getDisplayName(locale).replaceFirstChar {
+                if (it.isLowerCase()) it.titlecase(locale) else it.toString()
+            }
+        }
+    }
+    val selectedIndex = selectedLocale?.let { selected ->
+        locales.indexOfFirst { LocaleList.matchesLanguageAndScript(it, selected) } + 1
+    } ?: 0
+    val onSelect: (Int) -> Unit = { index ->
+        if (index in labels.indices) {
+            repository.selectLocale(if (index == 0) null else locales[index - 1])
+            selectedLocale = repository.selectedLocale()
+        }
+    }
+
+    EtaDropdownPreference(
+        title = stringResource(R.string.settings_language),
+        summary = summary,
+        items = labels.map { label -> EtaDropdownItem(text = label) },
+        selectedIndex = selectedIndex,
+        startAction = startAction,
+        // 语言入口用 COUI Translate 字形：地球字形 GlobalVpn 在 EtaColorIcon
+        // 映射中对应 Wifi 实心图标，借作语言会误读；Translate 未在映射表内，
+        // 以 General 类别饱和色渲染，类别与通用组一致。
+        icon = CouiIcons.Outlined.Translate,
+        iconCategory = EtaIconCategory.General,
+        onSelectedIndexChange = onSelect,
+    )
+}

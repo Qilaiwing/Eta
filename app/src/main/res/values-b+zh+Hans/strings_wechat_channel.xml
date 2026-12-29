@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="message_channels_title">消息渠道</string>
+    <string name="message_channels_summary">在其他应用里与 Eta 对话</string>
+    <string name="message_channels_footer">经渠道发送的消息会经过对应平台的服务器。每个渠道在 Eta 内有独立会话，可查看完整处理过程。</string>
+    <string name="wechat_channel_title">微信</string>
+    <string name="wechat_channel_summary">扫码登录，在微信里与 Eta 对话</string>
+    <string name="wechat_status_not_logged_in">未登录</string>
+    <string name="wechat_status_logged_in">已登录</string>
+    <string name="wechat_status_running">运行中</string>
+    <string name="wechat_status_processing">正在处理消息</string>
+    <string name="wechat_status_backoff">网络异常，重试中</string>
+    <string name="wechat_status_stopped">已停止</string>
+    <string name="wechat_token_expired">登录已失效，请重新扫码连接。</string>
+    <string name="wechat_login_title">扫码登录</string>
+    <string name="wechat_login_hint">打开微信扫描二维码，连接你的账号。</string>
+    <string name="wechat_login_waiting">等待扫码…</string>
+    <string name="wechat_login_scanned">已扫码，请在手机上确认…</string>
+    <string name="wechat_login_need_verify_code">请输入微信中显示的验证码</string>
+    <string name="wechat_login_verify_code_hint">验证码</string>
+    <string name="wechat_login_verify_code_submit">提交</string>
+    <string name="wechat_login_expired">二维码已过期，正在生成新的…</string>
+    <string name="wechat_login_refresh">刷新二维码</string>
+    <string name="wechat_login_failed">获取二维码失败，请检查网络后重试。</string>
+    <string name="wechat_login_link_fallback">二维码无法显示，请在微信中打开此链接：</string>
+    <string name="wechat_account_title">账号</string>
+    <string name="wechat_account_bot_id">Bot ID</string>
+    <string name="wechat_account_user_id">你的微信 ID</string>
+    <string name="wechat_enable_title">启用微信渠道</string>
+    <string name="wechat_enable_summary">保持前台服务运行以接收消息；长轮询空闲时耗电很低。</string>
+    <string name="wechat_allow_others_title">回复其他人</string>
+    <string name="wechat_allow_others_summary">默认关闭：只回复你本人（扫码账号）。打开后，任何给 Bot 发消息的人都能用你的模型与工具调用 Eta。</string>
+    <string name="wechat_logout">退出登录</string>
+    <string name="wechat_logout_confirm_title">退出微信登录？</string>
+    <string name="wechat_logout_confirm_message">渠道将停止，本机保存的登录信息将被删除。之后可随时重新扫码。</string>
+    <string name="wechat_notice_title">工作原理</string>
+    <string name="wechat_notice_body">消息经腾讯服务器中转。Bot 不能主动发起对话：请先在微信里给它发一条消息，Eta 会在微信里回复。每位发送者在 Eta 会话列表中有独立会话，并标识为微信来源。</string>
+    <string name="wechat_fg_title">微信渠道运行中</string>
+    <string name="wechat_fg_text">Eta 正在监听微信消息</string>
+    <string name="wechat_action_stop">停止</string>
+    <string name="wechat_conversation_title">WeChat</string>
+    <string name="wechat_media_placeholder">[用户在微信发送了媒体（图片/文件/视频/语音）。当前尚不支持媒体下载，你无法看到其内容。请根据文本回复，或请用户描述内容。]</string>
+    <string name="wechat_reply_no_model">Eta 尚未配置模型，请先打开 Eta 完成模型设置。</string>
+    <string name="wechat_reply_empty">（Eta 未产生回复。）</string>
+    <string name="wechat_reply_failed">Eta 处理这条消息失败，请稍后再试。</string>
+    <string name="wechat_send_failed">回复发送到微信失败。</string>
+</resources>

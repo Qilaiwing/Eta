@@ -7,6 +7,7 @@
     <string name="imagegen_backend_doubao">豆包（火山方舟 Seedream）</string>
     <string name="imagegen_backend_qwen">千問（阿里雲百煉 Qwen-Image）</string>
     <string name="imagegen_backend_siliconflow">矽基流動（SiliconFlow）</string>
+    <string name="imagegen_backend_comfyui">ComfyUI（本機工作流）</string>
 
     <string name="imagegen_backend_short_gemini">Gemini</string>
     <string name="imagegen_backend_short_openai">OpenAI 相容</string>
@@ -14,6 +15,7 @@
     <string name="imagegen_backend_short_doubao">豆包 Seedream</string>
     <string name="imagegen_backend_short_qwen">千問 Qwen-Image</string>
     <string name="imagegen_backend_short_siliconflow">矽基流動</string>
+    <string name="imagegen_backend_short_comfyui">ComfyUI</string>
 
     <!-- Aspect ratios -->
     <string name="imagegen_aspect_ratio_auto">自動</string>
@@ -29,11 +31,13 @@
     <string name="imagegen_resolution_1k">1K 標準</string>
     <string name="imagegen_resolution_2k">2K 高畫質</string>
     <string name="imagegen_resolution_4k">4K 超高畫質</string>
+    <string name="imagegen_resolution_8k">8K 極致高畫質</string>
 
     <!-- Model presets -->
     <string name="imagegen_preset_custom_model">自訂模型 ID</string>
     <string name="imagegen_preset_label_kolors">可圖 Kolors</string>
-    <string name="imagegen_preset_note_gemini_nano_banana_2_1">主力推薦 · 1K/2K/4K 與多圖一致</string>
+    <string name="imagegen_preset_note_gemini_nano_banana_3">最新主力 · 支援 1K~8K 與多圖編輯</string>
+    <string name="imagegen_preset_note_gemini_nano_banana_2_1">1K/2K/4K 與多圖一致</string>
     <string name="imagegen_preset_note_gemini_3_1_flash_lite">極速低價 · 僅 1K 解析度</string>
     <string name="imagegen_preset_note_gemini_3_1_flash">支援 1K~4K 與多參考圖</string>
     <string name="imagegen_preset_note_gemini_3_pro">專業排版與複雜指令推理</string>
@@ -58,7 +62,6 @@
 
     <!-- Settings screen -->
     <string name="imagegen_enable_title">啟用 AI 生圖</string>
-    <string name="imagegen_enable_summary">開啟後任何對話模型都能自動呼叫生圖與改圖工具，生成的圖片直接顯示在聊天串流中</string>
     <string name="imagegen_section_service">生圖服務</string>
     <string name="imagegen_provider_channel">提供商</string>
     <string name="imagegen_credential_source">金鑰來源</string>
@@ -66,8 +69,6 @@
     <string name="imagegen_link_provider_no_key">%1$s（未填 Key）</string>
     <string name="imagegen_link_standalone">獨立填寫 API Key</string>
     <string name="imagegen_model_presets">常用模型預設</string>
-    <string name="imagegen_official_default">官方預設</string>
-    <string name="imagegen_linked_provider_footer_with_url">目前完整複用「%1$s」的 API Key 與連線位址（%2$s）。如需指定其他位址或地域，請將「憑據來源」切換為「獨立填寫 API Key」。</string>
     <string name="imagegen_linked_provider_footer">已複用「%1$s」的金鑰與位址</string>
     <string name="imagegen_section_connection">連線與模型參數</string>
     <string name="imagegen_field_model_id">模型 ID</string>
@@ -77,8 +78,6 @@
     <string name="imagegen_gemini_endpoint_vertex">Google Cloud Vertex AI</string>
     <string name="imagegen_field_base_url_optional">介面位址（留空使用官方預設）</string>
     <string name="imagegen_field_vertex_project">Vertex Project（Express 模式留空）</string>
-    <string name="imagegen_field_vertex_project_placeholder">留空使用官方 global Express 端點</string>
-    <string name="imagegen_field_vertex_location">Vertex Location</string>
     <string name="imagegen_field_vertex_location_default">Vertex Location（預設 global）</string>
     <string name="imagegen_field_openai_base_url">介面 Base URL（OpenAI 或相容中轉）</string>
     <string name="imagegen_field_xai_base_url">xAI Base URL</string>
@@ -89,24 +88,19 @@
     <string name="imagegen_field_qwen_base_url">專屬業務空間網域（選填，留空使用所選地域官方網域）</string>
     <string name="imagegen_field_siliconflow_base_url">矽基流動 Base URL</string>
     <string name="imagegen_field_api_key">API Key</string>
-    <string name="imagegen_toggle_api_key_visibility">切換 API Key 可見性</string>
     <string name="imagegen_section_defaults">生成預設偏好</string>
     <string name="imagegen_default_aspect_ratio">畫面比例</string>
     <string name="imagegen_default_quality_tier">畫質</string>
     <string name="imagegen_default_resolution">清晰度</string>
     <string name="imagegen_quality_standard_auto">標準畫質（自動）</string>
     <string name="imagegen_quality_high">高畫質（High）</string>
-    <string name="imagegen_resolution_fixed_by_model">%1$s（目前模型固定）</string>
     <string name="imagegen_doubao_watermark_title">加入 AI 生成浮水印</string>
     <string name="imagegen_doubao_watermark_summary">在圖片右下角加入浮水印</string>
     <string name="imagegen_qwen_prompt_extend_title">提示詞智慧潤飾</string>
     <string name="imagegen_qwen_prompt_extend_summary">自動補充畫面細節</string>
     <string name="imagegen_qwen_watermark_title">加入 Qwen-Image 浮水印</string>
-    <string name="imagegen_default_off">預設關閉</string>
     <string name="imagegen_action_test">試畫測試</string>
     <string name="imagegen_action_testing">試畫中…</string>
-    <string name="imagegen_action_save_config">儲存設定</string>
-    <string name="imagegen_action_saving">儲存中…</string>
     <string name="imagegen_section_local_images">本機圖片</string>
     <string name="imagegen_open_gallery">已生成圖片</string>
     <string name="imagegen_gallery_summary_empty">暫無本機圖片</string>
@@ -146,15 +140,17 @@
     <string name="imagegen_gallery_empty_title">還沒有生成的圖片</string>
     <string name="imagegen_gallery_empty_summary">開啟 AI 生圖後，在聊天裡讓 Eta 畫圖即可自動儲存到這裡</string>
     <plurals name="imagegen_gallery_header_summary">
-        <item quantity="other">共 %1$d 張 · 佔用 %2$s（點按大圖可儲存或分享）</item>
+        <item quantity="other">%1$d 張 · %2$s</item>
     </plurals>
+    <string name="imagegen_disabled_footer">開啟後，可在對話中讓 Eta 生成與編輯圖片。</string>
     <string name="imagegen_generated_image_desc">AI 生成的圖片</string>
-    <string name="imagegen_gallery_delete_image_desc">刪除圖片</string>
-    <string name="imagegen_gallery_no_prompt">未記錄提示詞</string>
 
     <!-- Chat message card -->
     <string name="imagegen_card_completed">圖片生成完成</string>
     <string name="imagegen_card_failed">圖片生成失敗</string>
+    <string name="imagegen_card_title">AI 生圖</string>
+    <string name="imagegen_card_image_count">%1$d 張</string>
+    <string name="imagegen_card_cancelled">圖片生成已取消</string>
     <string name="imagegen_card_generating">正在繪製圖片</string>
     <string name="imagegen_card_generating_multiple">正在繪製圖片（%1$d 張）</string>
     <string name="imagegen_card_editing">正在編輯圖片</string>
@@ -180,7 +176,7 @@
     <string name="imagegen_error_url_invalid">介面位址格式無效</string>
     <string name="imagegen_error_url_missing_scheme">介面位址缺少協定頭（https://）</string>
     <string name="imagegen_error_url_missing_host">介面位址缺少有效主機名稱</string>
-    <string name="imagegen_error_url_https_required">攜帶 API Key 的公開網路介面必須使用 HTTPS 協定</string>
+    <string name="imagegen_error_url_https_required">公開網路介面必須使用 HTTPS 協定，僅本機與區域網路私網位址允許 HTTP</string>
     <string name="imagegen_store_error_publish_failed">無法原子發佈生成圖片：%1$s</string>
     <string name="imagegen_store_error_save_local_failed">儲存生成圖片至本機失敗</string>
     <string name="imagegen_store_error_read_image_failed">無法讀取圖片資料</string>
@@ -227,4 +223,16 @@
     <string name="imagegen_http_error_summary">%1$s請求失敗（HTTP %2$d）：%3$s</string>
     <string name="imagegen_http_error_summary_with_code">%1$s請求失敗（HTTP %2$d / %3$s）：%4$s</string>
     <string name="imagegen_deprecation_gpt_image_1">OpenAI 官方已下線 gpt-image-1，請改用 gpt-image-2.6-flare / gpt-image-2.5-flare 或 gpt-image-1.5</string>
+    <string name="imagegen_client_label_comfyui">ComfyUI</string>
+    <string name="imagegen_error_comfyui_auto_mapping_failed">無法自動辨識 ComfyUI 的 %1$s 節點，請在節點映射中手動填寫節點 ID 與欄位名稱</string>
+    <string name="imagegen_error_comfyui_empty_output">ComfyUI 已完成工作流，但輸出節點沒有傳回圖片</string>
+    <string name="imagegen_error_comfyui_execution_failed">ComfyUI 工作流執行失敗，請檢查節點連線與 ComfyUI 主控台日誌</string>
+    <string name="imagegen_error_comfyui_invalid_response">ComfyUI 傳回了無法解析的回應</string>
+    <string name="imagegen_error_comfyui_mapping_invalid">ComfyUI 節點映射無效（%1$s）</string>
+    <string name="imagegen_error_comfyui_system_stats_invalid">目標位址未傳回有效的 ComfyUI 系統資訊，請檢查位址與 ComfyUI 服務</string>
+    <string name="imagegen_error_comfyui_timeout">等待 ComfyUI 生成逾時，請檢查服務狀態或稍後重試</string>
+    <string name="imagegen_error_comfyui_workflow_empty">請先上傳或貼上 ComfyUI API Format 工作流 JSON</string>
+    <string name="imagegen_error_comfyui_workflow_invalid">ComfyUI 工作流 JSON 無效，請貼上透過「Export (API)」匯出的 API Format 工作流</string>
+    <string name="imagegen_error_comfyui_workflow_too_large">工作流 JSON 超過 2 MB 上限</string>
+    <string name="imagegen_error_comfyui_workflow_ui_format">這是 ComfyUI 介面格式工作流，請在 ComfyUI 中使用「Export (API)」匯出 API Format 後再貼上</string>
 </resources>

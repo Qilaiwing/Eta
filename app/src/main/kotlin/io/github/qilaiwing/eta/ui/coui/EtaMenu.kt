@@ -1,0 +1,716 @@
+package io.github.qilaiwing.eta.ui.coui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import com.itos.coui.effect.couiButtonFeedback
+import com.itos.coui.icon.Icon
+import com.itos.coui.icons.CouiIcons
+import com.itos.coui.layout.CouiPageDefaults
+import com.itos.coui.layout.Item
+import com.itos.coui.layout.rememberCouiImeInsets
+import com.itos.coui.menu.CouiMenuItem
+import com.itos.coui.menu.CouiMenuAnchor
+import com.itos.coui.menu.CouiMenuDefaults
+import com.itos.coui.menu.CouiMenuStyle
+import com.itos.coui.menu.Menu
+import com.itos.coui.menu.couiMenuAnchor
+import com.itos.coui.menu.rememberCouiMenuAnchor
+import com.itos.coui.menu.rememberCouiWindowBackdrop
+import com.itos.coui.text.CouiTextKind
+import com.itos.coui.theme.CouiTheme
+import com.itos.coui.scroll.couiVerticalScroll
+import com.itos.coui.motion.couiScaleVisibility
+import com.itos.coui.motion.rememberCouiScaleVisibility
+import kotlin.math.roundToInt
+
+/**
+ * Eta 菜单项：兼容 COUI `CouiMenuItem` 的字段，并补充 Eta 设置页需要的双行摘要 [summary] 与文字色 [contentColor]。
+ * 双行摘要菜单无法用 COUI `CouiMenuItem` 表达，由 [EtaSummaryMenuPopup] 以同一套 COUI 颜色/圆角/排版绘制。
+ * 注意：[contentColor] 在自绘路径同时作用于文字与图标，在 COUI 原生路径只能映射为图标色（`iconTint`），
+ * 文字色由 COUI 主题决定；菜单最多两级（与 COUI 一致），第三级会在 [EtaMenu] 处直接报错而非静默丢弃。
+ */
+data class EtaMenuItem<T>(
+    val value: T,
+    val text: String,
+    val summary: String? = null,
+    val icon: ImageVector? = null,
+    val enabled: Boolean = true,
+    val selected: Boolean = false,
+    val dividerBefore: Boolean = false,
+    val contentColor: Color = Color.Unspecified,
+    val children: List<EtaMenuItem<T>> = emptyList(),
+)
+
+/** 设置页下拉项：`text` 为主文本，[summary] 为可选第二行说明。 */
+data class EtaDropdownItem(
+    val text: String,
+    val summary: String? = null,
+    val enabled: Boolean = true,
+)
+
+/** 锚点边界的非 snapshot 持有者：布局回调逐帧写入不触发重组，打开浮层时再快照。 */
+internal class EtaAnchorBoundsHolder {
+    var bounds: IntRect = IntRect.Zero
+}
+
+internal fun Rect.toIntRect(): IntRect = IntRect(
+    left = left.roundToInt(),
+    top = top.roundToInt(),
+    right = right.roundToInt(),
+    bottom = bottom.roundToInt(),
+)
+
+/** 菜单是否必须走 Eta 自绘弹出层：任何一项有摘要时 COUI `CouiMenuItem` 无法表达；Robolectric 下 COUI 菜单阴影无法创建。 */
+internal fun etaMenuNeedsCustomPopup(items: List<EtaMenuItem<*>>, robolectric: Boolean = isRobolectricRuntime()): Boolean =
+    robolectric || items.any { item -> !item.summary.isNullOrBlank() }
+
+/**
+ * Eta 统一菜单：
+ * - 普通/多级/带图标菜单（无摘要、非 Robolectric）直接使用 COUI `Menu`，自动获得 COUI 的入退场、锚点定位、
+ *   选中勾与背景模糊材质；
+ * - 带双行摘要的菜单以及 Robolectric 环境使用 [EtaSummaryMenuPopup]，保持同样的 COUI 配色、圆角与交互语义。
+ */
+@Composable
+fun <T> EtaMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    items: List<EtaMenuItem<T>>,
+    onItemClick: (EtaMenuItem<T>) -> Unit,
+    modifier: Modifier = Modifier,
+    anchorBounds: IntRect? = null,
+    anchor: CouiMenuAnchor? = null,
+    offset: DpOffset = DpOffset.Zero,
+    headerText: String? = null,
+    style: CouiMenuStyle = CouiMenuDefaults.style(),
+) {
+    require(items.all { item -> item.children.all { it.children.isEmpty() } }) {
+        "EtaMenu 最多支持两级菜单，第三级子项无法用 COUI Menu 表达"
+    }
+    require(items.none { item -> !item.summary.isNullOrBlank() && item.children.isNotEmpty() }) {
+        "带摘要的菜单项走自绘弹出层，不支持子菜单；请去掉 summary 或 children"
+    }
+    val useCustom = etaMenuNeedsCustomPopup(items)
+    if (useCustom) {
+        EtaSummaryMenuPopup(
+            expanded = expanded,
+            onDismissRequest = onDismissRequest,
+            items = items,
+            onItemClick = onItemClick,
+            modifier = modifier,
+            anchorBounds = anchorBounds,
+            offset = offset,
+            headerText = headerText,
+            style = style,
+        )
+        return
+    }
+    val couiItems = remember(items) {
+        items.map { item ->
+            CouiMenuItem(
+                value = item,
+                text = item.text,
+                icon = item.icon,
+                selected = item.selected,
+                enabled = item.enabled,
+                dividerBefore = item.dividerBefore,
+                iconTint = item.contentColor.takeIf { it.isSpecified },
+                children = item.children.map { child -> child.toCouiMenuItem() },
+            )
+        }
+    }
+    Menu(
+        modifier = modifier,
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        items = couiItems,
+        onItemClick = { couiItem -> onItemClick(couiItem.value) },
+        showSelectionCheckmark = true,
+        offset = offset,
+        anchor = anchor,
+        headerText = headerText,
+        style = style,
+    )
+}
+
+/**
+ * 锚定菜单：锚点内容与菜单同处一个组合，[anchorContent] 收到 `open` 回调，
+ * 调用后以触点/锚点边界定位弹出 [EtaMenu]（原生路径自动获得 COUI Menu 的
+ * 玻璃材质、圆角、行高、选中勾与入退场动效；摘要项走同规格自绘弹出层）。
+ *
+ * [expanded] 由调用方持有：`open` 仅请求展开（经 [onExpandedChange]），
+ * 调用方也可直接改 [expanded] 外部控制（如附件菜单锚点忽略 `open`）。
+ * [modifier] 作用于锚点容器（如整行长按菜单的 fillMaxWidth + padding）。
+ */
+@Composable
+fun <T> EtaAnchoredMenu(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    items: List<EtaMenuItem<T>>,
+    onItemClick: (EtaMenuItem<T>) -> Unit,
+    modifier: Modifier = Modifier,
+    anchorContent: @Composable (open: () -> Unit) -> Unit,
+) {
+    val couiAnchor = rememberCouiMenuAnchor()
+    // 锚点边界只在打开瞬间需要：滚动中 onGloballyPositioned 逐帧回调，
+    // 若写 snapshot state 会让锚点子树与菜单逐帧重组（设置页滚动/打开卡顿）。
+    // 改存普通 holder（不触发重组），打开时才快照进 state。
+    val boundsHolder = remember { EtaAnchorBoundsHolder() }
+    var anchorBounds by remember { mutableStateOf(IntRect.Zero) }
+    LaunchedEffect(expanded) {
+        // 外部直接置 expanded=true（绕过 open 回调）时同样快照最新边界。
+        if (expanded) anchorBounds = boundsHolder.bounds
+    }
+    Box(
+        modifier = modifier
+            .couiMenuAnchor(couiAnchor)
+            .onGloballyPositioned { coordinates ->
+                boundsHolder.bounds = coordinates.boundsInWindow().toIntRect()
+            },
+    ) {
+        anchorContent {
+            anchorBounds = boundsHolder.bounds
+            couiAnchor.open { onExpandedChange(true) }
+        }
+        // EtaMenu 必须位于锚点 Box 内部：调用方绕过 open 回调外部置 expanded=true 时
+        // （如附件菜单），COUI Menu 无触点信息，按 Popup 父布局 bounds 定位；
+        // 若菜单是 Box 的兄弟节点，父布局为整宽容器，菜单会被定位到右对齐。
+        // 置于 Box 内后父布局即锚点本身，菜单与锚点对齐（底贴按钮顶，与 COUI 原生一致）。
+        EtaMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) },
+            items = items,
+            onItemClick = onItemClick,
+            anchorBounds = anchorBounds,
+            anchor = couiAnchor,
+        )
+    }
+}
+
+private fun <T> EtaMenuItem<T>.toCouiMenuItem(): CouiMenuItem<EtaMenuItem<T>> = CouiMenuItem(
+    value = this,
+    text = text,
+    icon = icon,
+    selected = selected,
+    enabled = enabled,
+    dividerBefore = dividerBefore,
+    iconTint = contentColor.takeIf { it.isSpecified },
+    children = emptyList(),
+)
+
+/**
+ * 计算锚定弹出菜单的位置（像素，窗口坐标系）。
+ *
+ * 规则：
+ * 1. 优先显示在锚点下方（`anchor.bottom + gap`），空间不足时翻到上方（`anchor.top - gap - popupHeight`）；
+ * 2. 上下都放不下时选择空间更大的一侧并贴边；
+ * 3. 水平方向与锚点起始边对齐，并夹在窗口可用区域内；
+ * 4. 垂直方向始终夹在 [window] 内（调用方传入已扣除 IME 的可见窗口）。
+ */
+internal fun computeEtaMenuPosition(
+    anchor: IntRect,
+    window: IntRect,
+    popupSize: IntSize,
+    marginPx: Int,
+    gapPx: Int,
+): IntOffset {
+    val minX = window.left + marginPx
+    val maxX = (window.right - marginPx - popupSize.width).coerceAtLeast(minX)
+    val x = anchor.left.coerceIn(minX, maxX)
+
+    val minY = window.top + marginPx
+    val maxY = (window.bottom - marginPx - popupSize.height).coerceAtLeast(minY)
+    val below = anchor.bottom + gapPx
+    val above = anchor.top - gapPx - popupSize.height
+    val spaceBelow = (window.bottom - marginPx) - anchor.bottom
+    val spaceAbove = anchor.top - (window.top + marginPx)
+    val preferredY = when {
+        spaceBelow >= popupSize.height + gapPx -> below
+        spaceAbove >= popupSize.height + gapPx -> above
+        spaceBelow >= spaceAbove -> below
+        else -> above
+    }
+    return IntOffset(x, preferredY.coerceIn(minY, maxY))
+}
+
+/** 悬浮提示条位置：水平居中于锚点并夹在窗口内，优先显示在下方，空间不足时翻到上方。 */
+internal fun computeEtaTooltipPosition(
+    anchor: IntRect,
+    window: IntRect,
+    popupSize: IntSize,
+    marginPx: Int,
+    gapPx: Int,
+    preferAbove: Boolean = false,
+): IntOffset {
+    val minX = window.left + marginPx
+    val maxX = (window.right - marginPx - popupSize.width).coerceAtLeast(minX)
+    val centeredX = anchor.left + (anchor.width - popupSize.width) / 2
+    val x = centeredX.coerceIn(minX, maxX)
+
+    val minY = window.top + marginPx
+    val maxY = (window.bottom - marginPx - popupSize.height).coerceAtLeast(minY)
+    val below = anchor.bottom + gapPx
+    val above = anchor.top - gapPx - popupSize.height
+    val spaceBelow = (window.bottom - marginPx) - anchor.bottom
+    val spaceAbove = anchor.top - (window.top + marginPx)
+    val fitsBelow = spaceBelow >= popupSize.height + gapPx
+    val fitsAbove = spaceAbove >= popupSize.height + gapPx
+    val preferredY = when {
+        preferAbove && fitsAbove -> above
+        fitsBelow -> below
+        fitsAbove -> above
+        spaceBelow >= spaceAbove -> below
+        else -> above
+    }
+    return IntOffset(x, preferredY.coerceIn(minY, maxY))
+}
+
+/** Popup 定位器：把窗口底部收到的 IME 高度从可用区域中扣除，实现菜单/提示的键盘避让。 */
+internal class EtaAnchoredPopupPositionProvider(
+    /** 调用方捕获的锚点窗口坐标；非空时优先于系统给的父布局 bounds 定位。 */
+    private val capturedAnchor: IntRect? = null,
+    private val imeBottomPx: Int = 0,
+    private val marginPx: Int = 0,
+    private val gapPx: Int = 0,
+    private val offsetXPx: Int = 0,
+    private val offsetYPx: Int = 0,
+    private val tooltip: Boolean = false,
+    private val preferAbove: Boolean = false,
+) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val visibleWindow = IntRect(
+            left = 0,
+            top = 0,
+            right = windowSize.width,
+            bottom = (windowSize.height - imeBottomPx).coerceAtLeast(0),
+        )
+        val effectiveAnchor = capturedAnchor?.takeIf { it != IntRect.Zero } ?: anchorBounds
+        val adjustedAnchor = effectiveAnchor.translate(offsetXPx, offsetYPx)
+        return if (tooltip) {
+            computeEtaTooltipPosition(
+                anchor = adjustedAnchor,
+                window = visibleWindow,
+                popupSize = popupContentSize,
+                marginPx = marginPx,
+                gapPx = gapPx,
+                preferAbove = preferAbove,
+            )
+        } else {
+            computeEtaMenuPosition(
+                anchor = adjustedAnchor,
+                window = visibleWindow,
+                popupSize = popupContentSize,
+                marginPx = marginPx,
+                gapPx = gapPx,
+            )
+        }
+    }
+}
+
+/**
+ * 自绘 COUI 风格菜单弹出层：用于双行摘要项与 Robolectric 环境。
+ * 使用 Compose `Popup`（独立窗口、可返回键/外点关闭）并按 COUI Token 绘制表面、分隔线、选中勾与禁用态。
+ */
+@Composable
+internal fun <T> EtaSummaryMenuPopup(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    items: List<EtaMenuItem<T>>,
+    onItemClick: (EtaMenuItem<T>) -> Unit,
+    modifier: Modifier = Modifier,
+    anchorBounds: IntRect? = null,
+    offset: DpOffset = DpOffset.Zero,
+    headerText: String? = null,
+    style: CouiMenuStyle = CouiMenuDefaults.style(),
+) {
+    // COUI 缩放显隐动效：退场期间保留 Popup，缩放/透明度/前景模糊与原生浮层一致。
+    val visibility = rememberCouiScaleVisibility(expanded)
+    if (!visibility.isPresent) return
+    val density = LocalDensity.current
+    val imeInsets = rememberCouiImeInsets()
+    val imeBottomPx = imeInsets.getBottom(density)
+    val marginPx = with(density) { 8.dp.roundToPx() }
+    val gapPx = with(density) { 6.dp.roundToPx() }
+    val offsetXPx = with(density) { offset.x.roundToPx() }
+    val offsetYPx = with(density) { offset.y.roundToPx() }
+    val provider = remember(anchorBounds, imeBottomPx, marginPx, gapPx, offsetXPx, offsetYPx) {
+        EtaAnchoredPopupPositionProvider(
+            capturedAnchor = anchorBounds,
+            imeBottomPx = imeBottomPx,
+            marginPx = marginPx,
+            gapPx = gapPx,
+            offsetXPx = offsetXPx,
+            offsetYPx = offsetYPx,
+        )
+    }
+    Popup(
+        popupPositionProvider = provider,
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(
+            focusable = expanded,
+            dismissOnBackPress = expanded,
+            dismissOnClickOutside = expanded,
+            // 钉死无遮罩/无窗口模糊：灰晕只可能来自窗口层 dim/blurBehind，
+            // 背景处理只由浮层自身玻璃材质承担（深浅色一致）。
+            scrimAlpha = 0f,
+            blurBehindRadius = 0.dp,
+        ),
+    ) {
+        // 与 COUI Menu 同规格：宽 160-256、容器纵 padding 8、玻璃表面（窗口源）+ 纯色降级。
+        Column(
+            modifier = modifier
+                .couiScaleVisibility(visibility)
+                .widthIn(min = 160.dp, max = 256.dp)
+                .etaGlassPanelSurface(
+                    backdrop = rememberCouiWindowBackdrop(),
+                    shape = CouiMenuDefaults.shape,
+                    fallbackColor = style.colors.container,
+                    borderColor = style.colors.outlineVariant,
+                    dark = CouiTheme.isDark,
+                    // 与模型/上下文弹窗同修：关渲染器投影，避免卡片外灰矩形。
+                    fallbackShadowElevation = if (CouiTheme.isDark) 8.dp else 6.dp,
+                    fallbackShadowAmbientAlpha = 0f,
+                    fallbackShadowSpotAlpha = if (CouiTheme.isDark) 0.16f else 0.10f,
+                    rendererShadowEnabled = false,
+                )
+                .padding(vertical = 8.dp),
+        ) {
+            if (!headerText.isNullOrBlank()) {
+                BasicText(
+                    text = headerText,
+                    style = style.headerTextStyle.copy(
+                        color = Color(if (CouiTheme.isDark) 0x8AFFFFFF else 0x8A000000),
+                        textAlign = TextAlign.Center,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(top = 4.dp, bottom = 8.dp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .couiVerticalScroll(rememberScrollState()),
+            ) {
+                items.forEach { item ->
+                    if (item.dividerBefore) {
+                        EtaMenuDivider(style)
+                    }
+                    EtaSummaryMenuItem(
+                        item = item,
+                        style = style,
+                        onClick = { if (expanded) onItemClick(item) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EtaMenuDivider(style: CouiMenuStyle) {
+    // COUI Menu 分隔线：总高 8dp、线厚 1dp、左右内缩 20dp、outlineVariant alpha ×0.6。
+    val outline = style.colors.outlineVariant
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(8.dp)
+            .padding(horizontal = 20.dp, vertical = 3.5.dp)
+            .background(outline.copy(alpha = outline.alpha * 0.6f)),
+    )
+}
+
+@Composable
+private fun <T> EtaSummaryMenuItem(
+    item: EtaMenuItem<T>,
+    style: CouiMenuStyle,
+    onClick: () -> Unit,
+) {
+    val source = remember { MutableInteractionSource() }
+    val dark = CouiTheme.isDark
+    // 勾选选中模式（与 EtaMenu 原生路径一致）：选中不改文字色、不加底色，仅行尾对勾。
+    val contentColor = when {
+        !item.enabled -> style.colors.onSurface.copy(alpha = 0.38f)
+        item.contentColor.isSpecified -> item.contentColor
+        else -> style.colors.onSurface
+    }
+    val titleStyle = style.itemTextStyle.copy(color = contentColor)
+    val summaryStyle = style.headerTextStyle.copy(
+        color = if (!item.enabled) style.colors.onSurface.copy(alpha = 0.38f) else style.colors.onSurfaceVariant,
+    )
+    val interactionModifier = if (item.enabled) {
+        Modifier
+            .couiButtonFeedback(
+                dark = dark,
+                interactionSource = source,
+                enabled = true,
+                list = true,
+            )
+            .clickable(
+                interactionSource = source,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .semantics { selected = item.selected }
+    } else {
+        Modifier.semantics(mergeDescendants = true) {
+            selected = item.selected
+            disabled()
+            onClick { false }
+        }
+    }
+    // COUI Menu 行规格：行高 40dp（摘要双行时增高）、状态层内缩横 8/纵 1.5、
+    // 内容 padding 横 12/纵 8（纵向扣除状态层内缩）、图标 20dp 间距 12dp。
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 40.dp)
+            .padding(horizontal = 8.dp, vertical = 1.5.dp)
+            .clip(CouiMenuDefaults.itemShape)
+            .then(interactionModifier)
+            .padding(horizontal = 12.dp, vertical = 6.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (item.icon != null) {
+            Icon(
+                imageVector = item.icon,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+                tint = contentColor,
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = item.text,
+                style = titleStyle,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!item.summary.isNullOrBlank()) {
+                BasicText(
+                    text = item.summary,
+                    style = summaryStyle,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (item.selected) {
+            // 行尾对勾 24dp onSurface；禁用选中项保留占位（与 COUI 一致）。
+            if (item.enabled) {
+                Icon(
+                    imageVector = EtaIcons.Ok,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                    tint = style.colors.onSurface,
+                )
+            } else {
+                Box(modifier = Modifier.size(24.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Eta 设置页下拉行（替代旧 `GlassDropdownPreference` / `GlassSpinnerPreference`）：
+ * 视觉使用 COUI `Item`（标题、可选摘要、尾部当前值与上下双箭头），点击弹出 [EtaMenu]；
+ * [icon] 非空时以彩色实心/饱和色字形（[EtaColorIcon] + [iconCategory]，无底衬）作前置图标，优先于 [startAction] 自绘槽；
+ * 所有项均无摘要时走 COUI 原生 `Menu`，任一项带摘要时使用双行摘要弹出层。
+ */
+@Composable
+fun EtaDropdownPreference(
+    title: String,
+    items: List<EtaDropdownItem>,
+    selectedIndex: Int,
+    onSelectedIndexChange: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    showValue: Boolean = true,
+    titleColor: Color = Color.Unspecified,
+    summary: String? = null,
+    summaryColor: Color = Color.Unspecified,
+    startAction: (@Composable () -> Unit)? = null,
+    bottomAction: (@Composable () -> Unit)? = null,
+    icon: ImageVector? = null,
+    iconCategory: EtaIconCategory = EtaIconCategory.Neutral,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    // 同 EtaAnchoredMenu：行边界存普通 holder，滚动逐帧回调不写 state，
+    // 避免整行与菜单逐帧重组；点击打开瞬间才快照。
+    val boundsHolder = remember { EtaAnchorBoundsHolder() }
+    var rowBounds by remember { mutableStateOf(IntRect.Zero) }
+    val couiAnchor = rememberCouiMenuAnchor()
+    val actualEnabled = enabled && items.isNotEmpty()
+    val colors = EtaTheme.colors
+    val dark = CouiTheme.isDark
+    val resolvedTitleColor = titleColor.takeOrElse { colors.onSurface }
+    val resolvedSummaryColor = summaryColor.takeOrElse { colors.onSurfaceVariantSummary }
+    val actionColor = if (actualEnabled) colors.onSurfaceVariantActions else colors.disabledOnSurface
+
+    LaunchedEffect(actualEnabled) {
+        if (!actualEnabled) expanded = false
+    }
+
+    val menuItems = remember(items, selectedIndex) {
+        items.mapIndexed { index, item ->
+            EtaMenuItem(
+                value = index,
+                text = item.text,
+                summary = item.summary,
+                enabled = item.enabled,
+                selected = index == selectedIndex,
+            )
+        }
+    }
+
+    Column(modifier = modifier) {
+        Item(
+            modifier = Modifier
+                .couiMenuAnchor(couiAnchor)
+                .onGloballyPositioned { coordinates ->
+                    boundsHolder.bounds = coordinates.boundsInWindow().toIntRect()
+                },
+            icon = if (icon != null) {
+                { EtaColorIcon(icon = icon, category = iconCategory, enabled = actualEnabled) }
+            } else {
+                startAction
+            },
+            iconSize = if (icon != null) EtaIconSizes.LeadingTile else CouiPageDefaults.iconSize,
+            enabled = actualEnabled,
+            dark = dark,
+            onClick = if (actualEnabled) {
+                {
+                    rowBounds = boundsHolder.bounds
+                    couiAnchor.open { expanded = true }
+                }
+            } else {
+                null
+            },
+            summary = summary?.takeIf { it.isNotEmpty() }?.let { text ->
+                {
+                    EtaCouiText(
+                        text = text,
+                        kind = CouiTextKind.ItemSummary,
+                        color = if (actualEnabled) resolvedSummaryColor else colors.disabledOnSurface,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            trailing = {
+                val value = items.getOrNull(selectedIndex)?.text
+                // 尾部值限制在行宽约一半以内并单行省略，避免长选中值挤压标题。
+                BoxWithConstraints {
+                    val valueMaxWidth = (maxWidth * 0.55f - 20.dp).coerceAtLeast(0.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (showValue && !value.isNullOrEmpty()) {
+                            EtaCouiText(
+                                text = value,
+                                kind = CouiTextKind.ItemValue,
+                                color = actionColor,
+                                modifier = Modifier.widthIn(max = valueMaxWidth),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = CouiIcons.Outlined.Popup,
+                            contentDescription = null,
+                            modifier = Modifier.size(EtaIconSizes.Inline),
+                            tint = actionColor,
+                        )
+                    }
+                }
+            },
+            title = {
+                EtaCouiText(
+                    text = title,
+                    kind = CouiTextKind.ItemTitle,
+                    color = if (actualEnabled) resolvedTitleColor else colors.disabledOnSurface,
+                    maxLines = 2,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+        )
+        if (bottomAction != null) {
+            Box(modifier = Modifier.padding(horizontal = CouiPageDefaults.rowPadding)) {
+                bottomAction()
+            }
+        }
+    }
+
+    EtaMenu(
+        expanded = expanded && actualEnabled,
+        onDismissRequest = { expanded = false },
+        items = menuItems,
+        onItemClick = { item ->
+            expanded = false
+            if (item.enabled) onSelectedIndexChange(item.value)
+        },
+        anchorBounds = rowBounds,
+        anchor = couiAnchor,
+    )
+}

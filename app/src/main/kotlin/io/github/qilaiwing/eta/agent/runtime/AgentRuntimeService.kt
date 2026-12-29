@@ -1,0 +1,1654 @@
+package io.github.qilaiwing.eta.agent.runtime
+
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import android.annotation.SuppressLint
+import android.app.Service
+import android.app.ActivityOptions
+import android.app.PendingIntent
+import io.github.qilaiwing.eta.ui.MainActivity
+import io.github.qilaiwing.eta.ui.conversationHandoffStartMode
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.res.Configuration
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.PowerManager
+import android.os.Process
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import io.github.qilaiwing.eta.R
+import io.github.qilaiwing.eta.agent.device.RootAccess
+import io.github.qilaiwing.eta.agent.media.AgentImageCodec
+import io.github.qilaiwing.eta.agent.overlay.AgentHapticFeedback
+import io.github.qilaiwing.eta.agent.overlay.AgentOverlayPhase
+import io.github.qilaiwing.eta.agent.overlay.AgentOverlayState
+import io.github.qilaiwing.eta.agent.overlay.AgentOverlayStatus
+import io.github.qilaiwing.eta.agent.overlay.AgentOverlayVisibilityPolicy
+import io.github.qilaiwing.eta.agent.overlay.applyEvent
+import io.github.qilaiwing.eta.agent.scheduler.ScheduledTaskRunContext
+import io.github.qilaiwing.eta.agent.scheduler.ScheduledTaskRunner
+import io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplayController
+import io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplayFluidCloud
+import io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplayFluidCloudFallbackState
+import io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplayPresentationMode
+import io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplayPresentationPolicy
+import io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplaySnapshot
+import io.github.qilaiwing.eta.config.Prefs
+import io.github.qilaiwing.eta.core.AndroidAgentLogger
+import io.github.qilaiwing.eta.core.AppStrings
+import io.github.qilaiwing.eta.core.safeLogType
+import io.github.qilaiwing.eta.data.repository.RuntimeConfigRepository
+import kotlin.concurrent.thread
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import io.github.qilaiwing.eta.agent.runtime.archive.AgentExternalArchivePayload
+import io.github.qilaiwing.eta.agent.runtime.archive.AgentRunArchiveStore
+import io.github.qilaiwing.eta.agent.runtime.archive.AgentRuntimeResultStore
+import io.github.qilaiwing.eta.agent.runtime.ipc.AgentEvent
+import io.github.qilaiwing.eta.agent.runtime.ipc.AgentRuntimeImageTransfer
+import io.github.qilaiwing.eta.agent.runtime.ipc.AgentRuntimeWire
+import io.github.qilaiwing.eta.agent.runtime.ipc.AgentUiHandoffPayload
+import io.github.qilaiwing.eta.agent.runtime.ipc.AgentWireText
+
+/**
+ * 模块进程内的通用 Agent Runtime。
+ *
+ * Hook 入口只发送请求和接收结果；模型调用、工具执行、运行状态浮窗都在本服务中完成。
+ */
+internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegistryOwner {
+
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val savedStateRegistryController = SavedStateRegistryController.create(this)
+
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+    override val savedStateRegistry: SavedStateRegistry
+        get() = savedStateRegistryController.savedStateRegistry
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val resultIo = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "agent-result-io") }
+    private val serviceMessenger = Messenger(IncomingHandler())
+
+    private val runs = RuntimeRunRegistry()
+    private val guiControl = GuiControlCoordinator.shared
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile private var destroyed = false
+    @Volatile private var lastGuiOwnerRunId: String? = null
+    private var displayedRun: RuntimeRunRegistry.Run? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var localPrefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    private var lastVirtualDisplayDiscrete: VirtualDisplayDiscreteState? = null
+    private var lastPresentationSignature: String? = null
+    private var lastFluidCloudPresentationActive: Boolean = false
+
+    internal val overlayHost by lazy {
+        AgentRuntimeOverlayHost(
+            serviceContext = this,
+            lifecycleOwner = this,
+            savedStateRegistryOwner = this,
+            mainHandler = mainHandler,
+            currentDisplayedRun = { displayedRun },
+            isKeepScreenOn = { keepScreenOn.value },
+            onPause = ::requestPause,
+            onResume = ::requestResume,
+            onStop = ::requestStop,
+            onSupplement = ::requestSupplement,
+            onDismissResult = ::dismissResult,
+            onOpenEtaFromResult = ::openEtaFromResult,
+            onFluidCloudStageClosed = ::handleFluidCloudStageClosed,
+        )
+    }
+    private val hideToken = Any()
+
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+        savedStateRegistryController.performRestore(null)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        overlayHost.attach()
+        Prefs.localAgentPreferences()?.let { prefs ->
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                when (key) {
+                    Prefs.Keys.AGENT_KEEP_SCREEN_ON_ENABLED -> mainHandler.post(::updateKeepScreenOn)
+                    Prefs.Keys.AGENT_VIRTUAL_DISPLAY_PRESENTATION_MODE -> {
+                        mainHandler.post(::handleVirtualDisplayPresentationSettingChanged)
+                    }
+                }
+            }
+            localPrefsListener = listener
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+        }
+        serviceScope.launch { guiControl.state.collect(::applyGuiControlState) }
+        serviceScope.launch {
+            VirtualDisplayController.snapshots.collect(::handleVirtualDisplaySnapshot)
+        }
+    }
+
+    /**
+     * 虚拟屏快照逐帧到达时只对离散字段变化做通知/浮窗策略更新，
+     * 避免 frame/frameSequence 触发重复 notify 或系统限流。
+     */
+    private fun handleVirtualDisplaySnapshot(snapshot: VirtualDisplaySnapshot) {
+        if (destroyed) return
+        val previous = lastVirtualDisplayDiscrete
+        val discrete = VirtualDisplayDiscreteState.from(snapshot)
+        val discreteChanged = discrete != previous
+        lastVirtualDisplayDiscrete = discrete
+        val activeChanged = overlayHost.updateVirtualDisplay(snapshot)
+        val sessionTransition = previous != null && previous.active != snapshot.active
+        if (sessionTransition) {
+            VirtualDisplayFluidCloudFallbackState.clear()
+        }
+        if (overlayHost.isFluidCloudStageOpen &&
+            (!snapshot.active || snapshot.materializingToMain || !isFluidCloudVirtualDisplayActive(snapshot))
+        ) {
+            overlayHost.dismissFluidCloudStage()
+            lastPresentationSignature = null
+        }
+        if (sessionTransition && previous.active && !snapshot.active) {
+            val endedRun = displayedRun
+            if (endedRun != null && endedRun.session.isTerminal && runs.all().isEmpty()) {
+                // 虚拟屏已结束/移交完成：终态 run 不再保留等待接管状态、临时舞台或残留通知。
+                if (guiControl.state.value.userPaused) guiControl.resumeForUser()
+                dismissAndStop()
+                return
+            }
+        }
+        if (!discreteChanged && !activeChanged) return
+        val presentationChanged = syncVirtualDisplayPresentation(force = activeChanged || sessionTransition)
+        if (activeChanged || presentationChanged) {
+            val fluidCloudActive = isFluidCloudVirtualDisplayActive(snapshot)
+            if (snapshot.active && fluidCloudActive) {
+                if (!overlayHost.isFluidCloudStageOpen) removeOverlayWindows()
+            } else if (snapshot.active) {
+                displayedRun?.let(::syncActiveRunOverlayVisibility)
+                if (displayedRun == null) ensureOverlayVisible()
+            } else {
+                val run = displayedRun
+                if (run == null || run.session.isTerminal) {
+                    removeAmbientWindows()
+                } else {
+                    syncActiveRunOverlayVisibility(run)
+                }
+            }
+        }
+        if (discreteChanged || presentationChanged) publishExecutionState()
+    }
+
+    private fun handleVirtualDisplayPresentationSettingChanged() {
+        if (destroyed) return
+        // 切换设置时清理临时流体云舞台并恢复对应显示方式策略。
+        overlayHost.dismissFluidCloudStage()
+        VirtualDisplayFluidCloudFallbackState.clear()
+        syncVirtualDisplayPresentation(force = true)
+        val snapshot = overlayHost.virtualDisplaySnapshot
+        if (snapshot.active && isFluidCloudVirtualDisplayActive(snapshot)) {
+            removeOverlayWindows()
+        } else if (snapshot.active) {
+            displayedRun?.let(::syncActiveRunOverlayVisibility)
+            if (displayedRun == null) ensureOverlayVisible()
+        }
+        publishExecutionState()
+    }
+
+    private fun isFluidCloudVirtualDisplayActive(
+        snapshot: VirtualDisplaySnapshot = overlayHost.virtualDisplaySnapshot,
+    ): Boolean {
+        val mode = Prefs.virtualDisplayPresentationMode()
+        val availability = VirtualDisplayFluidCloud.availability(this)
+        val dismissed = VirtualDisplayFluidCloudFallbackState.isDismissed(snapshot)
+        return VirtualDisplayPresentationPolicy.shouldUseFluidCloudForVirtualDisplay(
+            mode = mode,
+            virtualDisplayActive = snapshot.active,
+            availability = availability,
+            dismissedForSession = dismissed,
+        )
+    }
+
+    /**
+     * 应用显示方式/可用性决策：流体云且虚拟屏活动时移除浮窗但不释放虚拟屏；
+     * 回退悬浮窗或切换回悬浮窗时由调用方按既有可见性策略恢复浮窗。
+     */
+    private fun syncVirtualDisplayPresentation(force: Boolean = false): Boolean {
+        val snapshot = overlayHost.virtualDisplaySnapshot
+        val mode = Prefs.virtualDisplayPresentationMode()
+        val availability = VirtualDisplayFluidCloud.availability(this)
+        val dismissed = VirtualDisplayFluidCloudFallbackState.isDismissed(snapshot)
+        val useFluidCloud = VirtualDisplayPresentationPolicy.shouldUseFluidCloudForVirtualDisplay(
+            mode = mode,
+            virtualDisplayActive = snapshot.active,
+            availability = availability,
+            dismissedForSession = dismissed,
+        )
+        var stageOpen = overlayHost.isFluidCloudStageOpen
+        if (stageOpen && (!snapshot.active || !useFluidCloud)) {
+            overlayHost.dismissFluidCloudStage()
+            stageOpen = false
+        }
+        val signature = listOf(
+            mode.wireValue,
+            availability.isAvailable,
+            dismissed,
+            snapshot.active,
+            snapshot.displayId,
+            useFluidCloud,
+            stageOpen,
+        ).joinToString("|")
+        val previous = lastPresentationSignature
+        if (!force && previous == signature) return false
+        val wasFluidCloudActive = lastFluidCloudPresentationActive
+        lastPresentationSignature = signature
+        lastFluidCloudPresentationActive = useFluidCloud
+        if (snapshot.active && useFluidCloud) {
+            // 用户通过流体云临时展开的舞台必须被尊重，不能被逐帧/状态刷新立刻移除。
+            if (!stageOpen) {
+                overlayHost.resetExpansion()
+                removeOverlayWindows()
+                VirtualDisplayController.setStageExpanded(false)
+            }
+        } else if (snapshot.active && !useFluidCloud && wasFluidCloudActive) {
+            // 流体云不可用/被用户移除/切回悬浮窗：立即恢复悬浮窗入口。
+            if (displayedRun != null) {
+                displayedRun?.let(::syncActiveRunOverlayVisibility)
+            } else {
+                ensureOverlayVisible()
+            }
+        }
+        return force || previous != signature
+    }
+
+    private fun handleFluidCloudStageClosed() {
+        if (destroyed) return
+        // 用户已收起/关闭临时舞台：Runtime 重新发布状态，恢复流体云 Live Update 提升。
+        publishExecutionState()
+    }
+
+    /**
+     * 流体云通知点击入口：临时展开现有悬浮窗画廊舞台（深色样式）。
+     * 返回 false 表示虚拟屏不活动/设置不匹配/无悬浮窗权限或窗口添加失败，由入口页回退会话。
+     */
+    private fun openVirtualDisplayStage(): Boolean {
+        if (destroyed) return false
+        val snapshot = overlayHost.virtualDisplaySnapshot
+        if (!snapshot.active) return false
+        if (Prefs.virtualDisplayPresentationMode() != VirtualDisplayPresentationMode.FLUID_CLOUD) return false
+        if (!overlayHost.canShowOverlay()) return false
+        overlayHost.overlayState = displayedRun?.overlayState ?: overlayHost.overlayState
+        val opened = overlayHost.openFluidCloudStage()
+        if (!opened) return false
+        lastPresentationSignature = null
+        publishExecutionState()
+        return true
+    }
+
+    private fun handleVirtualDisplayFluidCloudDismissed() {
+        if (destroyed) return
+        val snapshot = overlayHost.virtualDisplaySnapshot
+        if (!snapshot.active) return
+        if (displayedRun?.session?.isTerminal == true && runs.all().isEmpty()) {
+            dismissAndStop()
+            return
+        }
+        overlayHost.dismissFluidCloudStage()
+        syncVirtualDisplayPresentation(force = true)
+        if (displayedRun != null) {
+            displayedRun?.let(::syncActiveRunOverlayVisibility)
+        } else {
+            ensureOverlayVisible()
+        }
+        publishExecutionState()
+    }
+
+    override fun onBind(intent: Intent): IBinder? {
+        if (intent.action != AgentRuntimeWire.ACTION_BIND) return null
+        return serviceMessenger.binder
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action != ACTION_KEEP_ALIVE || runs.all().isEmpty()) {
+            stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (runs.all().isNotEmpty()) {
+            AndroidAgentLogger.debug {
+                "Agent runtime client unbound while run is active; detached run continues"
+            }
+        }
+        return false
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!destroyed) {
+            mainHandler.post { overlayHost.onConfigurationChanged() }
+        }
+    }
+
+    override fun onDestroy() {
+        // 须在取消本服务的运行之前判断，取消后注册表里查不到自己的运行
+        val keepVirtualDisplay = guiOwnedOutsideRuntime()
+        destroyed = true
+        if (activeInstance === this) activeInstance = null
+        localPrefsListener?.let { listener ->
+            Prefs.localAgentPreferences()?.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+        localPrefsListener = null
+        setKeepScreenOn(false)
+        setRunCpuWakeLock(false)
+        runs.all().forEach { run ->
+            run.releaseIncoming()
+            run.session.cancel(
+                AppStrings.get(R.string.runtime_err_service_stopped, "Agent Runtime 服务已停止")
+            )
+        }
+        // 暂停只由本服务发起，而操作权协调器是进程级的：遗留的暂停会让 Eta MCP 服务的屏幕操作一直等待
+        guiControl.resumeForUser()
+        displayedRun = null
+        serviceScope.cancel()
+        AgentExecutionService.updateRunStatus(this, null, activeRunCount = 0)
+        resultIo.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+        overlayHost.detachAndDestroy()
+        if (!keepVirtualDisplay) VirtualDisplayController.release(this)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        super.onDestroy()
+    }
+
+    private inner class IncomingHandler : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            if (!isMessageSenderAllowed(msg)) {
+                if (msg.what == AgentRuntimeWire.MSG_START_RUN) {
+                    AgentRuntimeWire.closeImageDescriptors(msg.data)
+                } else if (msg.what == AgentRuntimeWire.MSG_STEER) {
+                    AgentWireText.close(msg.data)
+                }
+                return
+            }
+            when (msg.what) {
+                AgentRuntimeWire.MSG_START_RUN -> {
+                    val data = msg.data
+                    if (data == null) {
+                        finishWithFailure(
+                            AppStrings.get(R.string.runtime_err_missing_body, "Agent Runtime 请求缺少消息体"),
+                            msg.replyTo,
+                        )
+                        return
+                    }
+                    val incoming = runCatching {
+                        AgentRuntimeWire.incomingRunRequestFromBundle(data)
+                    }.getOrElse { throwable ->
+                        AndroidAgentLogger.warnThrottled("runtime_invalid_start_request") {
+                            "Agent runtime rejected invalid start request: type=${throwable.safeLogType()}"
+                        }
+                        finishWithFailure(
+                            AppStrings.get(R.string.runtime_err_invalid_format, "Agent Runtime 请求格式无效"),
+                            msg.replyTo,
+                        )
+                        return
+                    }
+                    val request = incoming.request
+                    if (request.runId.isBlank() || (request.operation != AgentRuntimeWire.OP_COMPACT && request.prompt.isBlank() && incoming.images.isEmpty() && !incoming.hasDeferredPrompt)) {
+                        incoming.close()
+                        finishWithFailure(
+                            AppStrings.get(
+                                R.string.runtime_err_missing_input,
+                                "Agent Runtime 请求缺少 runId 或用户输入",
+                            ),
+                            msg.replyTo,
+                        )
+                        return
+                    }
+                    ingestRunRequest(incoming, msg.replyTo)
+                }
+
+                AgentRuntimeWire.MSG_CANCEL -> {
+                    val runId = msg.data?.let(AgentRuntimeWire::runIdFromBundle).orEmpty()
+                    if (runId.isNotBlank()) cancelRun(runId)
+                }
+
+                AgentRuntimeWire.MSG_CANCEL_SUBAGENT -> {
+                    val data = msg.data ?: return
+                    val (runId, toolCallId, subagentId) = AgentRuntimeWire.cancelSubagentTargetFromBundle(data)
+                    if (toolCallId.isNotBlank() || subagentId.isNotBlank()) {
+                        io.github.qilaiwing.eta.agent.subagent.SubagentSessionStore.cancelSubagentByUser(
+                            parentRunId = runId,
+                            toolCallId = toolCallId,
+                            subagentId = subagentId,
+                        )
+                    }
+                }
+
+                AgentRuntimeWire.MSG_STEER -> {
+                    steerRun(msg.data, msg.replyTo)
+                }
+
+                AgentRuntimeWire.MSG_ACK_RESULT -> {
+                    val runId = AgentRuntimeWire.runIdFromBundle(msg.data ?: return)
+                    dispatchResultIo { AgentRuntimeResultStore.remove(this@AgentRuntimeService, runId) }
+                }
+
+                AgentRuntimeWire.MSG_READ_CONTEXT_RESULT -> {
+                    val runId = AgentRuntimeWire.runIdFromBundle(msg.data ?: return)
+                    val owner = msg.data.getString("context_owner").orEmpty()
+                    val replyTo = msg.replyTo
+                    dispatchResultIo {
+                        val target = AgentRuntimeResultStore.readOwned(this@AgentRuntimeService, runId, owner)
+                        sendResultNow(
+                            replyTo,
+                            target?.result ?: AgentRuntimeWire.RunResult(
+                                runId,
+                                false,
+                                "",
+                                AppStrings.get(
+                                    R.string.runtime_err_full_result_unavailable,
+                                    "完整运行结果不可用",
+                                ),
+                                contextSnapshotRef = runId,
+                            ),
+                        )
+                    }
+                }
+
+                AgentRuntimeWire.MSG_DRAIN_RESULTS -> {
+                    sendDrainedResults(msg.replyTo, msg.data?.getBoolean("complete_result_refs") == true)
+                }
+
+                AgentRuntimeWire.MSG_QUERY_ACTIVE_RUN -> {
+                    sendActiveRun(msg.replyTo)
+                }
+
+                AgentRuntimeWire.MSG_QUERY_ACTIVE_RUNS -> {
+                    sendActiveRuns(msg.replyTo)
+                }
+
+                AgentRuntimeWire.MSG_ATTACH_RUN -> {
+                    attachRun(
+                        runId = AgentRuntimeWire.runIdFromBundle(msg.data ?: return),
+                        replyTo = msg.replyTo,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun ingestRunRequest(
+        incoming: AgentRuntimeWire.IncomingRunRequest,
+        replyTo: Messenger?,
+    ) {
+        val run = admitRun(incoming.request, replyTo, incoming) ?: return
+        thread(name = "agent-runtime-image-ingest") {
+            val prepared = runCatching {
+                run.session.controller.throwIfCancelled()
+                run.awaitPredecessors()
+                val request = AgentRuntimeImageTransfer.materialize(incoming)
+                if (!AgentRuntimeRequestConfigResolver.requiresRuntimeConfig(request)) {
+                    request
+                } else {
+                    val runtimeConfig = runBlocking {
+                        if (AgentRuntimeRequestConfigResolver.usesDefaultRuntimeConfig(request)) {
+                            RuntimeConfigRepository.assistantOverlayRuntimeConfig()
+                        } else {
+                            RuntimeConfigRepository.oauthRuntimeConfigFor(
+                                providerId = request.config.providerId,
+                                authMode = request.config.authMode,
+                                modelName = request.config.model,
+                            )
+                        }
+                    } ?: throw RuntimeConfigUnavailableException()
+                    AgentRuntimeRequestConfigResolver.applyRuntimeConfig(request, runtimeConfig)
+                }
+            }
+            mainHandler.post {
+                run.releaseIncoming()
+                if (destroyed || !runs.contains(run) || run.session.controller.isCancelled) return@post
+                prepared.fold(
+                    onSuccess = { request ->
+                        val permissions = AgentRuntimePolicy.permissions(
+                            Prefs.localAgentPreferences(),
+                            io.github.qilaiwing.eta.agent.inspect.AppInspectPreferences.config(this@AgentRuntimeService),
+                        )
+                        run.prepared(
+                            request.copy(
+                                config = AgentRuntimePolicy.constrain(request.config, permissions),
+                            ),
+                        )
+                        executePreparedRun(run)
+                    },
+                    onFailure = { throwable ->
+                        AndroidAgentLogger.warnThrottled("runtime_request_prepare_failed") {
+                            "Agent runtime request preparation failed: type=${throwable.safeLogType()}"
+                        }
+                        failBeforeExecution(
+                            run,
+                            when (throwable) {
+                                is AgentRuntimeImageTransfer.ImageTransferException ->
+                                    throwable.message ?: AppStrings.get(
+                                        R.string.runtime_err_read_image_failed,
+                                        "Agent Runtime 无法读取图片",
+                                    )
+                                is RuntimeConfigUnavailableException ->
+                                    AppStrings.get(
+                                        R.string.runtime_err_no_model_configured,
+                                        "请先在 Eta 中配置可用的模型",
+                                    )
+                                else -> AppStrings.get(
+                                    R.string.runtime_err_prepare_failed,
+                                    "Agent Runtime 无法准备请求",
+                                )
+                            },
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    private fun startRun(
+        request: AgentRuntimeWire.RunRequest,
+        replyTo: Messenger? = null,
+    ) {
+        val run = admitRun(request, replyTo) ?: return
+        run.prepared(request)
+        executePreparedRun(run)
+    }
+
+    private fun admitRun(
+        request: AgentRuntimeWire.RunRequest,
+        replyTo: Messenger?,
+        incoming: AgentRuntimeWire.IncomingRunRequest? = null,
+    ): RuntimeRunRegistry.Run? {
+        if (destroyed) {
+            incoming?.close()
+            sendRequestIngestedTo(replyTo, request.runId)
+            sendResultTo(
+                replyTo,
+                AgentRuntimeWire.RunResult(
+                    request.runId,
+                    false,
+                    "",
+                    AppStrings.get(R.string.runtime_err_service_stopped, "Agent Runtime 服务已停止"),
+                ),
+            )
+            return null
+        }
+        val admission = runs.admit(request) {
+            lateinit var session: AgentRuntimeSession
+            session = AgentRuntimeSession(
+                runId = request.runId,
+                operation = request.operation,
+                eventSink = { event -> sendEventTo(replyTo, event) },
+                resultSink = { result -> sendResultTo(replyTo, result) },
+                beforeTerminalPublish = {
+                    runs.finish(request.runId, session)?.releaseIncoming()
+                    AgentExecutionService.release("run:${request.runId}")
+                    mainHandler.post {
+                        if (!destroyed) {
+                            publishExecutionState()
+                            updateKeepScreenOn()
+                            if (runs.all().isEmpty() && displayedRun == null && !guiControl.state.value.userPaused) stopSelf()
+                        }
+                    }
+                },
+            )
+            RuntimeRunRegistry.Run(request, session, incoming) {
+                sendRequestIngestedTo(replyTo, request.runId)
+            }
+        }
+        val run = when (admission) {
+            is RuntimeRunRegistry.Admission.Accepted -> admission.run
+            is RuntimeRunRegistry.Admission.Duplicate -> {
+                incoming?.close()
+                sendRequestIngestedTo(replyTo, request.runId)
+                if (replyTo != null) {
+                    val attached = admission.run.session.attach(
+                        eventSink = { event -> sendEventTo(replyTo, event) },
+                        resultSink = { result -> sendResultTo(replyTo, result) },
+                    )
+                    if (!attached) sendResultTo(
+                        replyTo,
+                        AgentRuntimeWire.RunResult(
+                            request.runId,
+                            false,
+                            "",
+                            AppStrings.get(
+                                R.string.runtime_err_finished_recover,
+                                "任务已结束，请恢复完整结果",
+                            ),
+                            contextSnapshotRef = request.runId,
+                            operation = request.operation,
+                        ),
+                    )
+                }
+                return null
+            }
+            is RuntimeRunRegistry.Admission.Rejected -> {
+                incoming?.close()
+                sendRequestIngestedTo(replyTo, request.runId)
+                AndroidAgentLogger.debug { "Agent runtime request rejected: code=${admission.code}" }
+                sendResultTo(replyTo, AgentRuntimeWire.RunResult(
+                    request.runId, false, "", admission.message,
+                    operation = request.operation, rewriteTargetMessageId = request.rewriteTargetMessageId,
+                ))
+                return null
+            }
+        }
+        // Root 入口保留原有绑定服务生命周期；新增 FGS 不能成为厂商后台入口的新前置权限。
+        // 静默定时任务与主动心智脉搏在设备具备后台豁免时跳过 FGS，做到运行时 0 通知。
+        val silentBackgroundRun = isSilentBackgroundRun(request)
+        val isMindPulseRun = request.handoff?.source == AgentRuntimeWire.ETA_MIND_PULSE_HANDOFF_SOURCE
+        val skipForegroundLease = isMindPulseRun ||
+            (silentBackgroundRun && ScheduledTaskRunner.canRunSilentlyWithoutForegroundService(this))
+        if (!skipForegroundLease) {
+            val allowBoundFallback = RootAccess.isGranted
+            val executionHeld = AgentExecutionService.acquire(
+                this, "run:${request.runId}", allowBoundFallback = allowBoundFallback,
+            ) { mainHandler.post { cancelRun(request.runId) } }
+            if (!executionHeld && !allowBoundFallback) {
+                failBeforeExecution(
+                    run,
+                    AppStrings.get(
+                        R.string.runtime_err_fgs_start_failed,
+                        "无法启动后台执行服务，请返回 Eta 后重试",
+                    ),
+                )
+                return null
+            }
+        }
+        admission.replacedRuns.forEach { cancelRun(it.runId) }
+        runCatching {
+            startService(Intent(this, AgentRuntimeService::class.java).setAction(ACTION_KEEP_ALIVE))
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_keep_alive_start_failed") {
+                "Agent runtime keep-alive start failed: type=${throwable.safeLogType()}"
+            }
+        }
+        // 新 run 允许重新尝试流体云；此前用户移除的回退标记只约束本轮虚拟屏会话。
+        VirtualDisplayFluidCloudFallbackState.clear()
+        lastPresentationSignature = null
+        publishExecutionState()
+        updateKeepScreenOn()
+        return run
+    }
+
+    private fun failBeforeExecution(run: RuntimeRunRegistry.Run, message: String) {
+        run.releaseIncoming()
+        val result = AgentRuntimeWire.RunResult(
+            run.runId, false, "", message,
+            operation = run.request.operation, rewriteTargetMessageId = run.request.rewriteTargetMessageId,
+        )
+        dispatchResultIo {
+            run.session.complete(result) {
+                runCatching { persistRunArtifacts(run.snapshotRequest(), result, emptyList()) }
+                    .onFailure { throwable ->
+                        AndroidAgentLogger.error("Agent runtime preparation result persistence failed: type=${throwable.safeLogType()}")
+                    }
+            }
+        }
+    }
+
+    private fun executePreparedRun(run: RuntimeRunRegistry.Run) {
+        if (!runs.contains(run)) return
+        val screenOnBinding = run.session.controller.register { mainHandler.post(::updateKeepScreenOn) }
+        thread(name = "agent-runtime") {
+            try {
+                executeRun(run)
+            } finally {
+                screenOnBinding.close()
+            }
+        }
+    }
+
+    private fun executeRun(run: RuntimeRunRegistry.Run) {
+        val outcome = AgentRuntimeRunExecutor(
+            context = this,
+            guiControl = guiControl,
+            currentPermissions = ::currentRuntimePermissions,
+            snapshotRequest = run::snapshotRequest,
+            onAcceptedEvent = { event, _ ->
+                handleAcceptedRunEvent(run, event)
+            },
+            onFinalizing = run::markFinalizing,
+            persistArtifacts = ::persistRunArtifacts,
+        ).execute(run.session, run.request)
+        if (!outcome.shouldUpdateHost) return
+        postTerminalOverlay(
+            run = run,
+            result = outcome.result,
+            completedContext = outcome.response?.let { completedResponse ->
+                outcome.completedRequest?.let { completedRequest ->
+                    RuntimeRunRegistry.CompletedContext(
+                        request = completedRequest,
+                        response = completedResponse,
+                    )
+                }
+            },
+        )
+    }
+
+    private fun handleAcceptedRunEvent(
+        run: RuntimeRunRegistry.Run,
+        event: AgentEvent,
+    ) {
+        if (event is AgentEvent.GuiControlChanged) {
+            run.guiStatus = event.status
+            if (event.status == GuiControlStatus.Acquired) {
+                run.hasUsedGuiOverlay = true
+                lastGuiOwnerRunId = run.runId
+            }
+        }
+        mainHandler.post {
+            if (destroyed) return@post
+            val guiState = guiControl.state.value
+            val ownsGui = guiState.ownerRunId == run.runId
+            // StateFlow 可以合并短暂的获得与释放；终态归属仍以顺序事件记录的最后所有者为准。
+            if (event is AgentEvent.GuiControlChanged && event.status == GuiControlStatus.Acquired &&
+                !guiState.userPaused && lastGuiOwnerRunId == run.runId && (ownsGui || guiState.ownerRunId == null)) {
+                bindDisplayedRun(run)
+            }
+            if (AgentOverlayVisibilityPolicy.shouldRecordForegroundExecution(event, true, run.hasUsedGuiOverlay)) {
+                run.hasExecutedForegroundTool = true
+                run.hasUsedGuiOverlay = true
+            }
+            runCatching {
+                run.overlayState = run.overlayState.applyEvent(event)
+                if (displayedRun === run && ownsGui && !run.session.isTerminal) {
+                    overlayHost.overlayState = run.overlayState
+                    syncActiveRunOverlayVisibility(run)
+                }
+                publishExecutionState()
+            }.onFailure { throwable ->
+                AndroidAgentLogger.warnThrottled("runtime_overlay_event_failed") {
+                    "Agent runtime overlay event failed: type=${throwable.safeLogType()}"
+                }
+            }
+        }
+    }
+
+    private fun persistRunArtifacts(
+        request: AgentRuntimeWire.RunRequest,
+        result: AgentRuntimeWire.RunResult,
+        events: List<AgentEvent>,
+    ) {
+        // outbox 是终态与在途 checkpoint 之间的提交点；失败时保留 checkpoint 供下次恢复。
+        persistCompletedRun(request, result)
+        runCatching { persistArchivedRun(request, result, events) }
+            .onFailure { throwable ->
+                AndroidAgentLogger.error(
+                    "Agent runtime archive persistence failed: type=${throwable.safeLogType()}"
+                )
+            }
+    }
+
+    private fun postTerminalOverlay(
+        run: RuntimeRunRegistry.Run,
+        result: AgentRuntimeWire.RunResult,
+        completedContext: RuntimeRunRegistry.CompletedContext? = null,
+    ) {
+        mainHandler.post {
+            if (destroyed) return@post
+            run.completedContext = completedContext
+            val guiState = guiControl.state.value
+            if (lastGuiOwnerRunId != run.runId ||
+                (guiState.ownerRunId != null && guiState.ownerRunId != run.runId)) return@post
+            bindDisplayedRun(run)
+            if (guiControl.state.value.userPaused) {
+                // run 已终态（正常完成或被停止/取消）：结束手动接管等待，由终态清理释放虚拟屏并撤下通知。
+                guiControl.resumeForUser()
+                VirtualDisplayController.setUserControlling(false)
+            }
+            updateKeepScreenOn()
+            runCatching {
+                if (result.ok) {
+                    enterFinalState(
+                        overlayHost.overlayState.copy(
+                            phase = AgentOverlayPhase.FINISHED,
+                            status = AgentOverlayStatus.ResultReady,
+                            detailText = result.content.trim().ifBlank { overlayHost.overlayState.detailText },
+                        ),
+                    )
+                } else {
+                    val stopped = run.session.controller.isCancelled || isStoppedError(result.error)
+                    enterFinalState(
+                        AgentOverlayState(
+                            phase = AgentOverlayPhase.FAILED,
+                            status = if (stopped) {
+                                AgentOverlayStatus.Stopped
+                            } else {
+                                AgentOverlayStatus.RunFailed
+                            },
+                            detailText = if (stopped) {
+                                AppStrings.get(R.string.runtime_err_stopped, LEGACY_STOPPED_ERROR)
+                            } else {
+                                result.error.orEmpty()
+                            },
+                        ),
+                    )
+                }
+            }.onFailure { throwable ->
+                AndroidAgentLogger.warnThrottled("runtime_terminal_overlay_failed") {
+                    "Agent runtime terminal overlay failed: type=${throwable.safeLogType()}"
+                }
+            }
+        }
+    }
+
+    private fun sendEventTo(
+        target: Messenger?,
+        event: AgentEvent,
+    ) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_EVENT)
+            msg.data = AgentRuntimeWire.eventToBundle(event)
+            target?.send(msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_event_delivery_failed") {
+                "Agent runtime event delivery failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun dispatchResultIo(block: () -> Unit) {
+        try {
+            resultIo.execute {
+                try { block() } catch (failure: Exception) {
+                    AndroidAgentLogger.warnThrottled("runtime_result_io_failed") {
+                        "Agent runtime result I/O failed: type=${failure.safeLogType()}"
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            AndroidAgentLogger.info("Agent runtime result delivery deferred after service stop")
+        }
+    }
+
+    private fun sendResultTo(target: Messenger?, result: AgentRuntimeWire.RunResult) {
+        dispatchResultIo { sendResultNow(target, result) }
+    }
+
+    private fun sendResultNow(
+        target: Messenger?,
+        result: AgentRuntimeWire.RunResult,
+    ) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_RESULT)
+            msg.data = AgentRuntimeWire.toBundle(result, cacheDir)
+            AgentWireText.send(target, msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_result_delivery_failed") {
+                "Agent runtime result delivery failed: type=${throwable.safeLogType()}"
+            }
+            // 不把传输失败伪装成已交付终态；引用使新客户端保留 outbox，等待完整恢复。
+            val fallback = AgentRuntimeWire.RunResult(
+                result.runId,
+                false,
+                "",
+                AppStrings.get(
+                    R.string.runtime_err_result_transfer_failed,
+                    "完整结果传输失败，已保存的历史未删除。请重新打开会话恢复。",
+                ),
+                contextSnapshotRef = result.runId,
+                operation = result.operation,
+            )
+            try {
+                target?.send(Message.obtain(null, AgentRuntimeWire.MSG_RESULT).apply {
+                    data = AgentRuntimeWire.toBundle(fallback)
+                })
+            } catch (deliveryFailure: Exception) {
+                AndroidAgentLogger.warnThrottled("runtime_result_failure_notice_undelivered") {
+                    "Agent runtime result notice undelivered: type=${deliveryFailure.safeLogType()}"
+                }
+            }
+        }
+    }
+
+    private fun sendRequestIngestedTo(
+        target: Messenger?,
+        runId: String,
+    ) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_REQUEST_INGESTED)
+            msg.data = AgentRuntimeWire.ackBundle(runId)
+            target?.send(msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_ingest_ack_failed") {
+                "Agent runtime ingest acknowledgement failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun sendDrainedResults(replyTo: Messenger?, referencesOnly: Boolean) {
+        dispatchResultIo { sendDrainedResultsNow(replyTo, referencesOnly) }
+    }
+
+    private fun sendDrainedResultsNow(replyTo: Messenger?, referencesOnly: Boolean) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_DRAIN_RESULTS_RESPONSE)
+            msg.data = AgentRuntimeWire.completedRunsToBundle(
+                if (referencesOnly) AgentRuntimeResultStore.pendingPage(this) else AgentRuntimeResultStore.list(this).take(8)
+            )
+            replyTo?.send(msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_drain_results_failed") {
+                "Agent runtime drain results failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun sendActiveRun(replyTo: Messenger?) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_QUERY_ACTIVE_RUN_RESPONSE)
+            val snapshots = runs.snapshots()
+            val runId = snapshots.firstOrNull { it.runId == guiControl.state.value.ownerRunId }?.runId
+                ?: snapshots.firstOrNull()?.runId.orEmpty()
+            msg.data = AgentRuntimeWire.ackBundle(runId)
+            replyTo?.send(msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_active_run_delivery_failed") {
+                "Agent runtime active run delivery failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun sendActiveRuns(replyTo: Messenger?) {
+        runCatching {
+            replyTo?.send(Message.obtain(null, AgentRuntimeWire.MSG_QUERY_ACTIVE_RUNS_RESPONSE).apply {
+                data = AgentRuntimeWire.activeRunsToBundle(runs.snapshots())
+            })
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_active_runs_delivery_failed") {
+                "Agent runtime active runs delivery failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun attachRun(runId: String, replyTo: Messenger?) {
+        val session = runs.get(runId)?.session
+        val attached = replyTo != null &&
+            runId.isNotBlank() &&
+            session?.runId == runId &&
+            session.attach(
+                eventSink = { event -> sendEventTo(replyTo, event) },
+                resultSink = { result -> sendResultTo(replyTo, result) },
+                onReplayComplete = { sendAttachRunResponse(runId, replyTo, attached = true) },
+            )
+        if (!attached) sendAttachRunResponse(runId, replyTo, attached = false)
+    }
+
+    private fun sendAttachRunResponse(runId: String, replyTo: Messenger?, attached: Boolean) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_ATTACH_RUN_RESPONSE)
+            msg.data = AgentRuntimeWire.attachRunResponseBundle(runId, attached)
+            replyTo?.send(msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_attach_run_delivery_failed") {
+                "Agent runtime attach response failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun persistCompletedRun(
+        request: AgentRuntimeWire.RunRequest,
+        result: AgentRuntimeWire.RunResult
+    ) {
+        val handoff = request.handoff ?: return
+        AgentRuntimeResultStore.add(
+            this,
+            AgentRuntimeWire.CompletedRun(
+                handoff = handoff,
+                result = result,
+                createdAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private fun persistArchivedRun(
+        request: AgentRuntimeWire.RunRequest,
+        result: AgentRuntimeWire.RunResult,
+        events: List<AgentEvent>
+    ) {
+        val handoff = request.handoff ?: return
+        val archivePayload = AgentExternalArchivePayload.from(handoff.payload) ?: return
+        if (!archivePayload.hasArchivableOutput(result.content, result.transcript)) return
+        val userImagePreviews = if (
+            handoff.source == AgentRuntimeWire.ETA_VOICE_HANDOFF_SOURCE
+        ) {
+            request.images
+                .asSequence()
+                .take(MAX_ARCHIVED_USER_IMAGE_PREVIEWS)
+                .mapNotNull { image ->
+                    AgentImageCodec.previewFromReference(this, image)?.reference
+                }
+                .toList()
+        } else {
+            emptyList()
+        }
+        AgentRunArchiveStore.add(
+            this,
+            AgentRunArchiveStore.ArchivedRun(
+                handoff = handoff,
+                events = events,
+                result = result,
+                createdAt = System.currentTimeMillis(),
+                userImagePreviews = userImagePreviews,
+            )
+        )
+    }
+
+    private fun finishWithFailure(
+        message: String,
+        replyTo: Messenger? = null,
+    ) {
+        sendResultTo(
+            replyTo,
+            AgentRuntimeWire.RunResult(runId = "", ok = false, content = "", error = message),
+        )
+    }
+
+    private fun requestStop(runId: String?) {
+        if (runId == null || runs.get(runId) == null) {
+            val terminalDisplayed = displayedRun?.runId == runId && displayedRun?.session?.isTerminal == true
+            if (terminalDisplayed && guiControl.state.value.ownerRunId == null) {
+                if (guiControl.state.value.userPaused) {
+                    guiControl.resumeForUser()
+                    VirtualDisplayController.setUserControlling(false)
+                }
+                dismissAndStop()
+                return
+            }
+            if (!guiControl.state.value.userPaused && displayedRun?.runId == runId &&
+                guiControl.state.value.ownerRunId == null) dismissAndStop()
+            return
+        }
+        cancelRun(runId)
+    }
+
+    private fun cancelRun(runId: String) {
+        if (runId.isBlank()) return
+        val run = runs.get(runId) ?: return
+        if (run.preparing) {
+            run.session.controller.cancel()
+            failBeforeExecution(
+                run,
+                AppStrings.get(R.string.runtime_err_stopped, LEGACY_STOPPED_ERROR),
+            )
+            return
+        }
+        val session = run.session
+        if (!session.isTerminal) {
+            session.controller.cancel()
+            run.overlayState = run.overlayState.copy(status = AgentOverlayStatus.Stopping)
+            if (displayedRun === run && !guiControl.state.value.userPaused) overlayHost.overlayState = run.overlayState
+            updateKeepScreenOn()
+            publishExecutionState()
+        }
+    }
+
+    private fun steerRun(data: Bundle?, replyTo: Messenger?) {
+        if (data == null) {
+            sendSteerResponse("", replyTo, accepted = false)
+            return
+        }
+        var runId = ""
+        val text = try {
+            runId = AgentRuntimeWire.runIdFromBundle(data)
+            AgentRuntimeWire.steerTextFromBundle(data).trim()
+        } catch (throwable: Throwable) {
+            AndroidAgentLogger.warnThrottled("runtime_invalid_steer_request") {
+                "Agent runtime rejected invalid steer request: type=${throwable.safeLogType()}"
+            }
+            ""
+        } finally {
+            AgentWireText.close(data)
+        }
+        val run = runId.takeIf(String::isNotBlank)?.let(runs::get)
+        val event = if (run != null && text.isNotBlank()) run.supplement(text) else null
+        if (run == null || event == null) {
+            sendSteerResponse(runId, replyTo, accepted = false)
+            return
+        }
+        AndroidAgentLogger.info(
+            "Agent runtime supplement received: index=${event.index}, chars=${event.text.length}"
+        )
+        run.overlayState = run.overlayState.applyEvent(event)
+        if (displayedRun === run && guiControl.state.value.ownerRunId == run.runId && !guiControl.state.value.userPaused) {
+            overlayHost.overlayState = run.overlayState
+        }
+        sendSteerResponse(runId, replyTo, accepted = true, supplementIndex = event.index)
+    }
+
+    private fun sendSteerResponse(
+        runId: String,
+        replyTo: Messenger?,
+        accepted: Boolean,
+        supplementIndex: Int = 0,
+    ) {
+        runCatching {
+            val msg = Message.obtain(null, AgentRuntimeWire.MSG_STEER_RESPONSE)
+            msg.data = AgentRuntimeWire.steerResponseBundle(runId, accepted, supplementIndex)
+            replyTo?.send(msg)
+        }.onFailure { throwable ->
+            AndroidAgentLogger.warnThrottled("runtime_steer_response_delivery_failed") {
+                "Agent runtime steer response failed: type=${throwable.safeLogType()}"
+            }
+        }
+    }
+
+    private fun requestPause(runId: String?) {
+        if (runId != null) guiControl.pauseForUser(runId)
+    }
+
+    private fun requestResume() {
+        guiControl.resumeForUser()
+        if (displayedRun?.session?.isTerminal == true && runs.all().isEmpty()) {
+            dismissAndStop()
+        }
+    }
+
+    private fun requestSupplement(runId: String?, text: String) {
+        val supplementText = text.trim()
+        if (supplementText.isBlank()) return
+        val run = displayedRun?.takeIf { it.runId == runId } ?: return
+        if (guiControl.state.value.userPaused && guiControl.state.value.ownerRunId == null) return
+        overlayHost.setCapsuleInputMode(focusable = false)
+        runs.get(run.runId)?.let { active ->
+            val event = active.supplement(supplementText)
+            if (event == null) {
+                if (!active.session.isTerminal) {
+                    overlayHost.overlayState = overlayHost.overlayState.copy(
+                        status = AgentOverlayStatus.Finishing,
+                    )
+                    return
+                }
+            } else {
+                AndroidAgentLogger.info(
+                    "Agent runtime supplement received: index=${event.index}, chars=${event.text.length}"
+                )
+                active.overlayState = active.overlayState.applyEvent(event)
+                overlayHost.overlayState = active.overlayState
+                return
+            }
+        }
+
+        val completed = run.completedContext ?: return
+        if (completed.request.operation != AgentRuntimeWire.OP_CHAT ||
+            completed.request.handoff?.source != AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE) {
+            overlayHost.overlayState = overlayHost.overlayState.copy(status = AgentOverlayStatus.ContinuationUnavailable)
+            return
+        }
+        val continuationRequest = AgentContinuationBuilder.build(
+            request = completed.request,
+            response = completed.response,
+            supplement = supplementText,
+        )
+        startRun(continuationRequest)
+    }
+
+    private fun ensureOverlayVisible() {
+        if (isFluidCloudVirtualDisplayActive() && !overlayHost.isFluidCloudStageOpen) return
+        overlayHost.showAmbient()
+    }
+
+    private fun syncActiveRunOverlayVisibility(run: RuntimeRunRegistry.Run?) {
+        if (isFluidCloudVirtualDisplayActive()) {
+            if (!overlayHost.isFluidCloudStageOpen) {
+                removeOverlayWindows()
+            }
+            return
+        }
+        if (AgentOverlayVisibilityPolicy.shouldSuppressOverlayInEtaUi(
+                handoffSource = run?.request?.handoff?.source,
+                etaUiInForeground = MainActivity.isInForeground,
+                virtualDisplayActive = overlayHost.virtualDisplayActive,
+            )
+        ) {
+            removeAmbientWindows()
+        } else {
+            ensureOverlayVisible()
+        }
+    }
+
+    private fun handleEtaUiVisibilityChanged() {
+        if (destroyed) return
+        if (isFluidCloudVirtualDisplayActive()) {
+            if (!overlayHost.isFluidCloudStageOpen) {
+                removeOverlayWindows()
+            }
+            publishExecutionState()
+            return
+        }
+        val run = displayedRun ?: return
+        val suppress = AgentOverlayVisibilityPolicy.shouldSuppressOverlayInEtaUi(
+            handoffSource = run.request.handoff?.source,
+            etaUiInForeground = MainActivity.isInForeground,
+            virtualDisplayActive = overlayHost.virtualDisplayActive,
+        )
+        if (overlayHost.isResultCardVisible) {
+            if (suppress) dismissResult(run)
+            return
+        }
+        val guiState = guiControl.state.value
+        val activeGuiRun = guiState.userPaused || (guiState.ownerRunId == run.runId && !run.session.isTerminal)
+        if (!activeGuiRun) return
+        if (suppress) {
+            removeAmbientWindows()
+        } else {
+            overlayHost.overlayState = run.overlayState
+            ensureOverlayVisible()
+        }
+        publishExecutionState()
+    }
+
+    private fun updateKeepScreenOn() {
+        val activeRun = !destroyed && runs.all().any { run ->
+            !run.session.isTerminal &&
+                !run.session.controller.isCancelled &&
+                !run.session.controller.isPaused &&
+                !isSilentBackgroundRun(run.request)
+        }
+        // CPU 保活与亮屏开关解耦：息屏后 CPU 睡眠会让流式 socket 停滞、被网关按空闲断开
+        // （「连接中断」反复重试）。run 活跃期持有 partial WakeLock，终态/销毁即释放；
+        // 静默后台 run（Mind/静默定时）不持，定时任务自带 WakeLock。
+        setRunCpuWakeLock(activeRun)
+        setKeepScreenOn(activeRun && Prefs.isEnabled(Prefs.Keys.AGENT_KEEP_SCREEN_ON_ENABLED))
+    }
+
+    private fun setRunCpuWakeLock(enabled: Boolean) {
+        if (enabled) {
+            val wakeLock = cpuWakeLock ?: runCatching {
+                getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, CPU_WAKE_LOCK_TAG)
+                    ?.apply { setReferenceCounted(false) }
+            }.getOrNull()?.also { cpuWakeLock = it }
+            if (wakeLock != null && !wakeLock.isHeld) {
+                runCatching { wakeLock.acquire() }
+            }
+        } else {
+            cpuWakeLock?.let { wakeLock ->
+                if (wakeLock.isHeld) runCatching { wakeLock.release() }
+            }
+        }
+    }
+
+    private fun applyGuiControlState(guiState: GuiControlCoordinator.State) {
+        if (destroyed) return
+        val owner = guiState.ownerRunId?.let(runs::get)
+        if (owner != null) {
+            owner.hasUsedGuiOverlay = true
+            if (displayedRun !== owner) {
+                bindDisplayedRun(owner)
+                AgentHapticFeedback.perform(this, AgentHapticFeedback.Type.RUN_STARTED)
+            }
+        }
+        when {
+            guiState.userPaused -> {
+                overlayHost.overlayState = (owner?.overlayState ?: AgentOverlayState.Initial).copy(
+                    phase = AgentOverlayPhase.PAUSED,
+                    status = AgentOverlayStatus.Paused,
+                    detailText = AppStrings.get(R.string.runtime_detail_gui_paused, "手机操作已暂停"),
+                )
+                owner?.overlayState = overlayHost.overlayState
+                syncActiveRunOverlayVisibility(owner ?: displayedRun)
+            }
+            owner != null -> {
+                if (owner.overlayState.phase == AgentOverlayPhase.PAUSED) {
+                    owner.overlayState = owner.overlayState.copy(
+                        phase = AgentOverlayPhase.RUNNING,
+                        status = AgentOverlayStatus.Continuing,
+                        detailText = "",
+                    )
+                }
+                overlayHost.overlayState = owner.overlayState
+                syncActiveRunOverlayVisibility(owner)
+            }
+            else -> removeAmbientWindows()
+        }
+        updateKeepScreenOn()
+        publishExecutionState()
+    }
+
+    private fun bindDisplayedRun(run: RuntimeRunRegistry.Run) {
+        if (displayedRun === run) return
+        removeOverlayWindows()
+        displayedRun?.completedContext = null
+        displayedRun = run
+        overlayHost.resetExpansion()
+    }
+
+    private fun publishExecutionState() {
+        syncVirtualDisplayPresentation()
+        val guiState = guiControl.state.value
+        val activeRuns = runs.all().filterNot { it.session.isTerminal }
+        val visibleRuns = activeRuns.filterNot { isSilentBackgroundRun(it.request) }
+        val owner = activeRuns.firstOrNull { it.runId == guiState.ownerRunId }
+        val promotableBackgroundRun = visibleRuns.firstOrNull { !it.hasUsedGuiOverlay && !it.isEnding }
+        val targetRun = owner ?: promotableBackgroundRun ?: visibleRuns.firstOrNull() ?: activeRuns.firstOrNull()
+        val allActiveRunsSilent = activeRuns.isNotEmpty() && visibleRuns.isEmpty() && owner == null
+        val status = if (owner != null && guiState.userPaused) {
+            AgentOverlayStatus.Paused
+        } else {
+            targetRun?.overlayState?.status
+        }
+        val handoff = targetRun?.request?.handoff
+        val conversationId = handoff
+            ?.takeIf { it.source == AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE }
+            ?.let { AgentUiHandoffPayload.from(it.payload).conversationId }
+            .orEmpty()
+        val archive = handoff
+            ?.takeIf { it.source != AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE }
+            ?.let { item -> AgentExternalArchivePayload.from(item.payload)?.conversationKey?.let { item.source to it } }
+        val snapshot = overlayHost.virtualDisplaySnapshot
+        val mode = Prefs.virtualDisplayPresentationMode()
+        val availability = VirtualDisplayFluidCloud.availability(this)
+        val dismissed = VirtualDisplayFluidCloudFallbackState.isDismissed(snapshot)
+        val stageOpen = overlayHost.isFluidCloudStageOpen
+        val fluidCloudVirtualDisplay = !stageOpen &&
+            VirtualDisplayPresentationPolicy.shouldUseFluidCloudForVirtualDisplay(
+                mode = mode,
+                virtualDisplayActive = snapshot.active,
+                availability = availability,
+                dismissedForSession = dismissed,
+            )
+        val suppressLiveUpdate = if (stageOpen) {
+            // 临时展开舞台期间流体云让位：撤销提升，收起后恢复。
+            true
+        } else {
+            VirtualDisplayPresentationPolicy.shouldSuppressLiveUpdate(
+                mode = mode,
+                virtualDisplayActive = snapshot.active,
+                availability = availability,
+                dismissedForSession = dismissed,
+                capsuleVisible = overlayHost.isCapsuleVisible,
+                resultCardVisible = overlayHost.isResultCardVisible,
+            )
+        }
+        val virtualDisplayNotice = if (fluidCloudVirtualDisplay) VirtualDisplayNotice.from(snapshot) else null
+        AgentExecutionService.updateRunStatus(
+            this,
+            if (allActiveRunsSilent) null else status,
+            activeRunCount = if (allActiveRunsSilent) 0 else visibleRuns.size.coerceAtLeast(if (owner != null) 1 else 0),
+            conversationId = conversationId,
+            archivedSource = archive?.first.orEmpty(),
+            archivedKey = archive?.second.orEmpty(),
+            taskTitle = targetRun?.request?.let(::executionTaskTitle).orEmpty(),
+            suppressLiveUpdate = suppressLiveUpdate,
+            virtualDisplay = virtualDisplayNotice,
+        )
+    }
+
+    /** 定时任务用任务名；其余运行用当前模型名（优先显示名，回退模型 ID）。 */
+    private fun executionTaskTitle(request: AgentRuntimeWire.RunRequest): String {
+        val scheduledName = scheduledRunContext(request)?.taskName?.let(::executionTaskSummary).orEmpty()
+        if (scheduledName.isNotEmpty()) return scheduledName
+        return executionModelLabel(request.config.modelDisplayName, request.config.model)
+    }
+
+    private fun isSilentBackgroundRun(request: AgentRuntimeWire.RunRequest): Boolean =
+        request.handoff?.source == AgentRuntimeWire.ETA_MIND_PULSE_HANDOFF_SOURCE ||
+            isSilentScheduledRun(request)
+
+    private fun isSilentScheduledRun(request: AgentRuntimeWire.RunRequest): Boolean =
+        scheduledRunContext(request)?.showRunningNotification == false
+
+    private fun scheduledRunContext(request: AgentRuntimeWire.RunRequest): ScheduledTaskRunContext? {
+        val handoff = request.handoff ?: return null
+        if (handoff.source != AgentRuntimeWire.SCHEDULED_TASK_HANDOFF_SOURCE) return null
+        return AgentExternalArchivePayload.from(handoff.payload)
+            ?.adapterPayload
+            ?.let(ScheduledTaskRunContext::fromAdapterPayload)
+    }
+
+    private fun setKeepScreenOn(enabled: Boolean) {
+        keepScreenOnState.value = enabled
+        overlayHost.setKeepScreenOn(enabled)
+        if (enabled) {
+            val wakeLock = screenWakeLock ?: runCatching {
+                @Suppress("DEPRECATION")
+                getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, WAKE_LOCK_TAG)
+                    ?.apply { setReferenceCounted(false) }
+            }.getOrNull()?.also { screenWakeLock = it }
+            if (wakeLock != null) {
+                // 有界亮屏：每次状态更新续期，run 挂起无进展时最多再亮 10 分钟自动息屏
+                runCatching { wakeLock.acquire(KEEP_SCREEN_ON_TIMEOUT_MS) }
+            }
+        } else {
+            screenWakeLock?.let { wakeLock ->
+                if (wakeLock.isHeld) runCatching { wakeLock.release() }
+            }
+        }
+    }
+
+    private fun openEtaFromResult(run: RuntimeRunRegistry.Run?) {
+        val handoff = run?.request?.handoff
+        val conversationId = handoff
+            ?.takeIf { it.source == AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE }
+            ?.let { AgentUiHandoffPayload.from(it.payload).conversationId }
+            ?.takeIf(String::isNotBlank)
+        val archive = handoff
+            ?.takeIf { it.source != AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE }
+            ?.let { item -> AgentExternalArchivePayload.from(item.payload)?.conversationKey?.let { item.source to it } }
+        val intent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .apply {
+                when {
+                    conversationId != null -> {
+                        action = MainActivity.ACTION_OPEN_CONVERSATION_ID
+                        putExtra(MainActivity.EXTRA_CONVERSATION_ID, conversationId)
+                    }
+                    archive != null -> {
+                        action = MainActivity.ACTION_OPEN_ARCHIVED_CONVERSATION
+                        putExtra(MainActivity.EXTRA_HANDOFF_SOURCE, archive.first)
+                        putExtra(MainActivity.EXTRA_CONVERSATION_KEY, archive.second)
+                    }
+                }
+            }
+        val options = ActivityOptions.makeBasic().apply {
+            pendingIntentBackgroundActivityStartMode = conversationHandoffStartMode()
+        }
+        val launched = runCatching {
+            PendingIntent.getActivity(
+                this, RESULT_OPEN_REQUEST_CODE, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ).send(this, 0, null, null, null, null, options.toBundle())
+        }
+        if (launched.isFailure) {
+            AndroidAgentLogger.warn("Agent runtime result open failed: type=${launched.exceptionOrNull()?.safeLogType()}")
+            return
+        }
+        dismissResult(run)
+    }
+
+    private fun dismissResult(run: RuntimeRunRegistry.Run?) {
+        if (run != null && displayedRun === run && lastGuiOwnerRunId == run.runId &&
+            guiControl.state.value.ownerRunId == null && !guiControl.state.value.userPaused) dismissAndStop()
+    }
+
+    private fun enterFinalState(finalState: AgentOverlayState) {
+        overlayHost.overlayState = finalState
+
+        // 流体云模式下没有结果卡片/悬浮窗承接：run 终态立即释放虚拟屏、清理临时舞台并撤下流体云通知。
+        if (isFluidCloudVirtualDisplayActive()) {
+            overlayHost.dismissFluidCloudStage()
+            overlayHost.resetExpansion()
+            removeOverlayWindows()
+            if (overlayHost.virtualDisplaySnapshot.materializingToMain) {
+                // 移交主屏进行中：保留“正在移交主屏”通知，待 handoff 完成释放虚拟屏后由 snapshot Inactive 收尾。
+                publishExecutionState()
+            } else {
+                dismissAndStop()
+            }
+            return
+        }
+
+        val run = displayedRun
+        val stopped = finalState.status == AgentOverlayStatus.Stopped
+        if (!stopped && AgentOverlayVisibilityPolicy.shouldShowResultCard(
+                hasExecutedForegroundTool = run?.hasExecutedForegroundTool == true,
+                handoffSource = run?.request?.handoff?.source,
+                etaUiInForeground = MainActivity.isInForeground,
+            )
+        ) {
+            // 先挂出半屏结果卡片再发布执行态，确保 isResultCardVisible 紧接胶囊退场，不露出灵动岛空窗
+            overlayHost.resetExpansion()
+            removeAmbientWindows()
+            if (overlayHost.showResultCard()) {
+                publishExecutionState()
+                mainHandler.removeCallbacksAndMessages(hideToken)
+            } else {
+                dismissAndStop()
+            }
+        } else {
+            dismissAndStop()
+        }
+    }
+
+    private fun removeAmbientWindows() {
+        overlayHost.removeAmbientWindows()
+    }
+
+    private fun dismissAndStop() {
+        // stopSelf 不会销毁仍被客户端绑定的服务；窗口关闭后不再保留完整请求与结果历史。
+        val endedRunId = displayedRun?.runId
+        displayedRun?.completedContext = null
+        displayedRun = null
+        removeOverlayWindows()
+        val guiState = guiControl.state.value
+        val otherRuntimeOwnsGui = guiState.ownerRunId != null &&
+            guiState.ownerRunId != endedRunId &&
+            runs.get(guiState.ownerRunId) != null
+        if (!guiState.userPaused && !otherRuntimeOwnsGui) {
+            releaseVirtualDisplayIfUnowned(endedRunId)
+        }
+        // 即使服务仍被客户端绑定（stopSelf 暂不销毁），也要立即刷新执行状态以撤下残留通知。
+        publishExecutionState()
+        if (runs.all().isEmpty() && !guiState.userPaused) stopSelf()
+    }
+
+    /**
+     * 释放虚拟屏并把 overlayHost 与展示缓存同步为 Inactive，避免控制器异步回收前
+     * 通知刷新仍按“虚拟屏活动”发布；释放本身幂等，重复调用安全。
+     */
+    private fun releaseVirtualDisplayIfUnowned(endedRunId: String? = null) {
+        if (guiOwnedOutsideRuntime(endedRunId)) return
+        val inactive = VirtualDisplaySnapshot.Inactive
+        overlayHost.updateVirtualDisplay(inactive)
+        lastVirtualDisplayDiscrete = VirtualDisplayDiscreteState.from(inactive)
+        lastPresentationSignature = null
+        lastFluidCloudPresentationActive = false
+        VirtualDisplayFluidCloudFallbackState.clear()
+        VirtualDisplayController.release(this)
+    }
+
+    /** 手机操作权在本服务之外的运行手中（Eta MCP 服务的外部会话）时，虚拟屏归它使用，不能随本服务回收。 */
+    private fun guiOwnedOutsideRuntime(ignoredOwnerRunId: String? = null): Boolean =
+        guiControl.state.value.ownerRunId
+            ?.takeIf { it != ignoredOwnerRunId }
+            ?.let { runs.get(it) == null } == true
+
+    private fun removeOverlayWindows() {
+        mainHandler.removeCallbacksAndMessages(hideToken)
+        overlayHost.removeAllWindows()
+    }
+
+    private fun isMessageSenderAllowed(msg: Message): Boolean =
+        msg.sendingUid == Process.myUid()
+
+    private fun isStoppedError(error: String?): Boolean {
+        if (error.isNullOrBlank()) return false
+        return error == LEGACY_STOPPED_ERROR ||
+            error == SYNTHETIC_STOPPED_ERROR ||
+            error == "Stopped" ||
+            error == AppStrings.get(R.string.runtime_err_stopped, LEGACY_STOPPED_ERROR)
+    }
+
+    private fun currentRuntimePermissions(): AgentRuntimePolicy.Permissions =
+        AgentRuntimePolicy.permissions(
+            Prefs.localAgentPreferences(),
+            io.github.qilaiwing.eta.agent.inspect.AppInspectPreferences.config(this),
+        )
+
+    companion object {
+        @Volatile
+        private var activeInstance: AgentRuntimeService? = null
+
+        // 有活跃任务且开启常亮开关时为 true；同步投影到 App 前台窗口、悬浮窗并持有屏幕唤醒锁。
+        private val keepScreenOnState = MutableStateFlow(false)
+        val keepScreenOn = keepScreenOnState.asStateFlow()
+
+        internal fun onEtaUiVisibilityChanged() {
+            val instance = activeInstance ?: return
+            instance.mainHandler.post { instance.handleEtaUiVisibilityChanged() }
+        }
+
+        /** 流体云通知点击入口请求展开现有悬浮窗舞台；结果通过回调返回，失败时由入口页回退会话。 */
+        internal fun requestOpenVirtualDisplayStage(onResult: (Boolean) -> Unit) {
+            val instance = activeInstance
+            if (instance == null) {
+                Handler(Looper.getMainLooper()).post { onResult(false) }
+                return
+            }
+            instance.mainHandler.post {
+                if (instance.destroyed) onResult(false) else onResult(instance.openVirtualDisplayStage())
+            }
+        }
+
+        internal fun onVirtualDisplayFluidCloudDismissed() {
+            val instance = activeInstance ?: return
+            instance.mainHandler.post { instance.handleVirtualDisplayFluidCloudDismissed() }
+        }
+
+        private const val ACTION_KEEP_ALIVE = "io.github.qilaiwing.eta.agent.runtime.KEEP_ALIVE"
+        private const val WAKE_LOCK_TAG = "Eta:AgentRun"
+        private const val CPU_WAKE_LOCK_TAG = "Eta:AgentRunCpu"
+        private const val KEEP_SCREEN_ON_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val LEGACY_STOPPED_ERROR = "已停止"
+        private const val SYNTHETIC_STOPPED_ERROR = "eta_status:stopped"
+        private const val HIDE_DELAY_MS = 2_500L
+        private const val RESULT_REVIEW_DELAY_MS = 120_000L
+        private const val RESULT_OPEN_REQUEST_CODE = 1108
+        private const val MAX_ARCHIVED_USER_IMAGE_PREVIEWS = 4
+    }
+
+    private data class VirtualDisplayDiscreteState(
+        val active: Boolean,
+        val displayId: Int,
+        val appName: String,
+        val packageName: String,
+        val userControlling: Boolean,
+        val materializingToMain: Boolean,
+    ) {
+        companion object {
+            fun from(snapshot: VirtualDisplaySnapshot): VirtualDisplayDiscreteState =
+                VirtualDisplayDiscreteState(
+                    active = snapshot.active,
+                    displayId = snapshot.displayId,
+                    appName = snapshot.appName,
+                    packageName = snapshot.packageName,
+                    userControlling = snapshot.userControlling,
+                    materializingToMain = snapshot.materializingToMain,
+                )
+        }
+    }
+
+    private class RuntimeConfigUnavailableException : IllegalStateException()
+}

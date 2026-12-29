@@ -24,13 +24,9 @@
 # 允许入口类混淆时，需要同步改写 java_init.list，避免 release 裁剪后模块失效。
 -dontwarn io.github.libxposed.annotation.**
 -adaptresourcefilecontents META-INF/xposed/java_init.list
--keep,allowoptimization,allowobfuscation class io.github.mangi.eta.ModuleMain {
+-keep,allowoptimization,allowobfuscation class io.github.qilaiwing.eta.ModuleMain {
     public <init>();
 }
-
-# R8 默认规则已覆盖 Compose 运行时；Miuix 图标是普通 Kotlin 代码，允许 R8 裁掉未使用图标。
-# -dontwarn 仅抑制 KMP 依赖在 Android 侧可能出现的可选平台 warning，不阻止裁剪。
--dontwarn top.yukonga.miuix.**
 
 # libxposed service 通过静态调用和 manifest provider 接入，交给 R8/Android 默认规则保留可达代码。
 -dontwarn io.github.libxposed.service.**
@@ -40,17 +36,17 @@
 # ── Release 日志策略 ────────────────────────────────────────────────────────
 # 仅删除 Eta 自有代码中的 Android VERBOSE/DEBUG 调用；INFO/WARN/ERROR 必须保留，
 # 第三方依赖的日志策略由依赖自身决定。
--maximumremovedandroidloglevel 3 class io.github.mangi.eta.** { *; }
+-maximumremovedandroidloglevel 3 class io.github.qilaiwing.eta.** { *; }
 
 # XposedModule.log 不是 android.util.Log，R8 无法通过上面的规则识别。
 # debug supplier 是纯观察 API；禁止在 supplier 内执行任何业务副作用。
--assumenosideeffects interface io.github.mangi.eta.core.AgentLogger {
+-assumenosideeffects interface io.github.qilaiwing.eta.core.AgentLogger {
     public abstract void debug(kotlin.jvm.functions.Function0);
 }
--assumenosideeffects class io.github.mangi.eta.core.AndroidAgentLogger {
+-assumenosideeffects class io.github.qilaiwing.eta.core.AndroidAgentLogger {
     public void debug(kotlin.jvm.functions.Function0);
 }
--assumenosideeffects class io.github.mangi.eta.core.ModuleLogger {
+-assumenosideeffects class io.github.qilaiwing.eta.core.ModuleLogger {
     public void debug(kotlin.jvm.functions.Function0);
 }
 
@@ -64,9 +60,14 @@
 -keepattributes SourceFile,LineNumberTable
 
 # app_process 通过固定类名启动受控的一方应用与虚拟屏操作入口。
--keep class io.github.mangi.eta.agent.phone.PhoneCommandMain {
+-keep class io.github.qilaiwing.eta.agent.phone.PhoneCommandMain {
     public static void main(java.lang.String[]);
 }
--keep class io.github.mangi.eta.agent.virtualdisplay.VirtualDisplayCommandMain {
+-keep class io.github.qilaiwing.eta.agent.virtualdisplay.VirtualDisplayCommandMain {
     public static void main(java.lang.String[]);
 }
+-keep class io.github.qilaiwing.eta.agent.context.DmpSqliteQueryMain {
+    public static void main(java.lang.String[]);
+}
+# 应用透视原生引擎按类名/字段名/哨兵值扫描自身 ART 内存进行自校准，禁止裁剪或重命名。
+-keep class io.github.qilaiwing.eta.agent.inspect.AppInspectCalibrationProbe { *; }

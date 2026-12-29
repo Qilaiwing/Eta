@@ -1,0 +1,677 @@
+package io.github.qilaiwing.eta.ui.markdown.rich
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.qilaiwing.eta.R
+import io.github.qilaiwing.eta.ui.coui.EtaArtifactCardShell
+import io.github.qilaiwing.eta.ui.coui.EtaArtifactHeader
+import io.github.qilaiwing.eta.ui.coui.EtaArtifactKind
+import io.github.qilaiwing.eta.ui.coui.EtaArtifactRow
+import io.github.qilaiwing.eta.ui.coui.EtaCheckboxVisual
+import io.github.qilaiwing.eta.ui.coui.EtaIconSizes
+import io.github.qilaiwing.eta.ui.coui.EtaIcons
+import io.github.qilaiwing.eta.ui.markdown.MarkdownStyle
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import io.github.qilaiwing.eta.ui.coui.EtaIcon
+import io.github.qilaiwing.eta.ui.coui.EtaRadioButtonVisual
+import com.itos.coui.textfield.CouiTextFieldDefaults
+import com.itos.coui.textfield.TextField
+import io.github.qilaiwing.eta.ui.coui.EtaSegmentedControl
+import io.github.qilaiwing.eta.ui.coui.EtaSlider
+import io.github.qilaiwing.eta.ui.coui.EtaText
+import io.github.qilaiwing.eta.ui.coui.EtaTheme
+
+/**
+ * 声明式交互表单卡片（`eta-ui` 围栏块）。
+ *
+ * 设计约束：
+ * - 100% Compose 原生绘制，零 WebView、零毛玻璃；唯一外壳是 14dp 圆角的扁平卡片；
+ * - 五种控件全部使用 COUI 组件（Checkbox/RadioButton 绘制 + 行语义、SegmentedControl、
+ *   Slider、TextField），不依赖 Material3；
+ * - 提交后走 [InteractiveFormStateStore] 落盘并立刻 [RichMarkdownInteractionHost.onSendPrompt]，
+ *   重新进入消息流仍呈现「已提交」紧凑态，点「重新修改」可回到展开编辑态并带回上次答案。
+ */
+@Composable
+internal fun EtaInteractiveUiCard(
+    spec: InteractiveUiSpec,
+    blockOffset: Int,
+    style: MarkdownStyle,
+    modifier: Modifier = Modifier,
+) {
+    val host = LocalRichMarkdownHost.current
+    val messageId = LocalMarkdownMessageId.current
+    val formKey = remember(messageId, spec.id, blockOffset) {
+        buildRichBlockKey(messageId, spec.id, blockOffset)
+    }
+    val submitted = host?.formStateStore?.getSubmitted(formKey)
+    var editingAgain by remember(formKey) { mutableStateOf(false) }
+
+    if (submitted != null && !editingAgain) {
+        SubmittedFormCard(
+            spec = spec,
+            summary = submitted.summaryText,
+            style = style,
+            modifier = modifier,
+            onReedit = { editingAgain = true },
+        )
+        return
+    }
+
+    // 重新编辑时带回上次答案，否则铺默认值。
+    val answers = remember(formKey, editingAgain) {
+        mutableStateMapOf<String, List<String>>().apply {
+            val restored = if (editingAgain) submitted?.values else null
+            if (restored != null) putAll(restored) else seedAnswers(spec, this)
+        }
+    }
+
+    val hasSubmittableControls = remember(spec.controls) {
+        spec.controls.any { it.kind != UiControlKind.Link }
+    }
+    val missingRequired = spec.controls.any { control ->
+        control.kind != UiControlKind.Link &&
+            control.required &&
+            answers[control.id].orEmpty().none { it.isNotBlank() }
+    }
+
+    EtaArtifactCardShell(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!spec.title.isNullOrBlank()) {
+            EtaArtifactHeader(
+                kind = EtaArtifactKind.Task,
+                title = spec.title,
+                subtitle = spec.description?.takeIf { it.isNotBlank() },
+            )
+        } else if (!spec.description.isNullOrBlank()) {
+            EtaText(
+                text = spec.description,
+                style = EtaTheme.textStyles.footnote2.copy(
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                ),
+                color = style.secondaryColor,
+            )
+        }
+
+        spec.controls.forEach { control ->
+            key(control.id) {
+                ControlSection(
+                    control = control,
+                    selected = answers[control.id].orEmpty(),
+                    style = style,
+                    onValueChange = { next -> answers[control.id] = next },
+                )
+            }
+        }
+
+        if (missingRequired) {
+            EtaText(
+                text = stringResource(R.string.rich_ui_required_hint),
+                style = EtaTheme.textStyles.footnote2.copy(fontSize = 11.5.sp),
+                color = EtaTheme.colors.error,
+            )
+        }
+
+        val submitLabel = spec.submitLabel?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.rich_ui_submit_send)
+
+        if (hasSubmittableControls) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                EtaText(
+                    text = stringResource(R.string.rich_ui_reset),
+                    style = EtaTheme.textStyles.footnote2.copy(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = style.secondaryColor,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable {
+                            answers.clear()
+                            seedAnswers(spec, answers)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                if (host != null) {
+                    val summary = RichInteractionFormatter.formatFormSubmission(spec, answers)
+                    val canSubmit = !missingRequired && summary.isNotBlank()
+                    EtaText(
+                        text = stringResource(R.string.rich_ui_fill_input),
+                        style = EtaTheme.textStyles.footnote2.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = if (summary.isNotBlank()) style.textColor else style.markerColor,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .border(0.5.dp, style.subtleBorderColor, CircleShape)
+                            .clickable(enabled = summary.isNotBlank()) {
+                                host.onFillInput(summary)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
+
+                    EtaText(
+                        text = submitLabel,
+                        style = EtaTheme.textStyles.footnote2.copy(
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = if (!canSubmit) style.markerColor else style.surfaceColor,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (!canSubmit) style.quoteBackground else style.strongColor,
+                            )
+                            .clickable(enabled = canSubmit) {
+                                host.formStateStore.markSubmitted(
+                                    formKey,
+                                    SubmittedFormRecord(
+                                        values = answers.mapValues { (_, v) -> v.toList() },
+                                        summaryText = summary,
+                                    ),
+                                )
+                                host.onSendPrompt(summary)
+                            }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+            }
+        }
+    }
+    }
+}
+
+/** 已提交紧凑态：产出物 shell + 卡头（标题 + 已提交徽标）+ 摘要 + 重新修改。 */
+@Composable
+private fun SubmittedFormCard(
+    spec: InteractiveUiSpec,
+    summary: String,
+    style: MarkdownStyle,
+    modifier: Modifier = Modifier,
+    onReedit: () -> Unit,
+) {
+    EtaArtifactCardShell(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            EtaArtifactHeader(
+                kind = EtaArtifactKind.Task,
+                title = spec.title?.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.rich_ui_submitted_badge),
+                badge = stringResource(R.string.rich_ui_submitted_badge),
+            )
+
+            if (summary.isNotBlank()) {
+                EtaText(
+                    text = summary,
+                    style = EtaTheme.textStyles.footnote2.copy(
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    ),
+                    color = style.textColor,
+                    maxLines = 6,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            EtaText(
+                text = stringResource(R.string.rich_ui_reedit),
+                style = EtaTheme.textStyles.footnote2.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = style.secondaryColor,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .border(0.5.dp, style.subtleBorderColor, CircleShape)
+                    .clickable(onClick = onReedit)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            )
+        }
+    }
+}
+
+/** 单个控件的标签 + 描述 + 具体交互体。 */
+@Composable
+private fun ControlSection(
+    control: UiControlSpec,
+    selected: List<String>,
+    style: MarkdownStyle,
+    onValueChange: (List<String>) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            EtaText(
+                text = control.label,
+                style = EtaTheme.textStyles.footnote1.copy(
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = style.textColor,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (control.required) {
+                Spacer(modifier = Modifier.width(3.dp))
+                EtaText(
+                    text = "*",
+                    style = EtaTheme.textStyles.footnote2.copy(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = EtaTheme.colors.error,
+                )
+            }
+            when (control.kind) {
+                UiControlKind.Checkbox -> if (selected.isNotEmpty()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    EtaText(
+                        text = stringResource(R.string.rich_ui_selected_count, selected.size),
+                        style = EtaTheme.textStyles.footnote2.copy(fontSize = 11.sp),
+                        color = style.secondaryColor,
+                        maxLines = 1,
+                    )
+                }
+                else -> Unit
+            }
+        }
+
+        if (!control.description.isNullOrBlank()) {
+            EtaText(
+                text = control.description,
+                style = EtaTheme.textStyles.footnote2.copy(
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                ),
+                color = style.secondaryColor,
+            )
+        }
+
+        when (control.kind) {
+            UiControlKind.Radio -> OptionList(
+                control = control,
+                selected = selected,
+                style = style,
+                multiSelect = false,
+                onToggle = { value ->
+                    onValueChange(if (selected.contains(value)) emptyList() else listOf(value))
+                },
+            )
+            UiControlKind.Checkbox -> OptionList(
+                control = control,
+                selected = selected,
+                style = style,
+                multiSelect = true,
+                onToggle = { value ->
+                    onValueChange(
+                        if (selected.contains(value)) selected - value else selected + value,
+                    )
+                },
+            )
+            UiControlKind.Segmented -> SegmentedRow(
+                control = control,
+                selected = selected,
+                style = style,
+                onSelect = { value -> onValueChange(listOf(value)) },
+            )
+            UiControlKind.Slider -> SliderRow(
+                control = control,
+                selected = selected,
+                style = style,
+                onValueChange = { text -> onValueChange(listOf(text)) },
+            )
+            UiControlKind.TextInput -> TextInputRow(
+                control = control,
+                selected = selected,
+                style = style,
+                onValueChange = { text -> onValueChange(listOf(text)) },
+            )
+            UiControlKind.Link -> LinkActionRow(
+                control = control,
+                style = style,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LinkActionRow(
+    control: UiControlSpec,
+    style: MarkdownStyle,
+) {
+    val uriHandler = LocalUriHandler.current
+    val targetUrl = control.url ?: return
+    val actionLabel = control.buttonText ?: stringResource(R.string.link_confirm_open_app)
+    val accent = EtaTheme.colors.primary
+    // 链接行：产出物行规格，副标题只露 host + 路径尾段，长 URL 不再整串挤占行宽。
+    EtaArtifactRow(
+        kind = EtaArtifactKind.Link,
+        title = actionLabel,
+        subtitle = linkDisplaySubtitle(targetUrl),
+        containerColor = accent.copy(alpha = 0.12f),
+        borderColor = accent.copy(alpha = 0.30f),
+        onClick = { uriHandler.openUri(targetUrl) },
+        showChevron = false,
+        trailingContent = {
+            EtaIcon(
+                imageVector = EtaIcons.OpenInNew,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(EtaIconSizes.Meta),
+            )
+        },
+    )
+}
+
+/** 链接副标题：host（去 www.）+ 路径尾段；无路径时只显示 host。 */
+private fun linkDisplaySubtitle(url: String): String {
+    val withoutScheme = url.substringAfter("://", url)
+    val host = withoutScheme.substringBefore('/').substringBefore('?')
+        .removePrefix("www.")
+    val pathTail = withoutScheme.substringAfter('/', "")
+        .substringBefore('?')
+        .trimEnd('/')
+        .substringAfterLast('/')
+    return if (pathTail.isNotBlank() && pathTail != host) "$host · $pathTail" else host
+}
+
+/** 单选 / 复选共用的圆角选项列表。 */
+@Composable
+private fun OptionList(
+    control: UiControlSpec,
+    selected: List<String>,
+    style: MarkdownStyle,
+    multiSelect: Boolean,
+    onToggle: (String) -> Unit,
+) {
+    val rowShape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = if (multiSelect) Modifier else Modifier.selectableGroup(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        control.options.forEach { option ->
+            val checked = selected.contains(option.value)
+            // COUI Checkbox/RadioButton 是纯绘制件，行拥有 toggleable/selectable 语义。
+            val rowInteraction = remember { MutableInteractionSource() }
+            val rowSelection = if (multiSelect) {
+                Modifier.toggleable(
+                    value = checked,
+                    interactionSource = rowInteraction,
+                    indication = null,
+                    role = Role.Checkbox,
+                ) { onToggle(option.value) }
+            } else {
+                Modifier.selectable(
+                    selected = checked,
+                    interactionSource = rowInteraction,
+                    indication = null,
+                    role = Role.RadioButton,
+                ) { onToggle(option.value) }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(rowShape)
+                    .background(if (checked) style.quoteBackground else style.surfaceColor)
+                    .border(
+                        width = 0.5.dp,
+                        color = if (checked) {
+                            EtaTheme.colors.primary.copy(alpha = 0.45f)
+                        } else {
+                            style.subtleBorderColor
+                        },
+                        shape = rowShape,
+                    )
+                    .then(rowSelection)
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SelectionIndicator(checked = checked, multiSelect = multiSelect)
+                Spacer(modifier = Modifier.width(9.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    EtaText(
+                        text = option.label,
+                        style = EtaTheme.textStyles.footnote1.copy(
+                            fontSize = 12.5.sp,
+                            fontWeight = if (checked) FontWeight.Medium else FontWeight.Normal,
+                        ),
+                        color = if (checked) style.strongColor else style.textColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!option.description.isNullOrBlank()) {
+                        EtaText(
+                            text = option.description,
+                            style = EtaTheme.textStyles.footnote2.copy(
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                            ),
+                            color = style.secondaryColor,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 单选圆环 / 复选方块：复用 COUI Checkbox / RadioButton 绘制。 */
+@Composable
+private fun SelectionIndicator(
+    checked: Boolean,
+    multiSelect: Boolean,
+) {
+    if (multiSelect) {
+        EtaCheckboxVisual(
+            checked = checked,
+            modifier = Modifier.size(18.dp),
+        )
+    } else {
+        EtaRadioButtonVisual(
+            selected = checked,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/** 分段胶囊条：直接复用 COUI SegmentedControl（主题同步，受控单选）。 */
+@Composable
+private fun SegmentedRow(
+    control: UiControlSpec,
+    selected: List<String>,
+    style: MarkdownStyle,
+    onSelect: (String) -> Unit,
+) {
+    val labels = control.options.map { it.label }
+    if (labels.isEmpty()) return
+    val selectedIndex = control.options.indexOfFirst { selected.contains(it.value) }.coerceAtLeast(0)
+    EtaSegmentedControl(
+        labels = labels,
+        selectedIndex = selectedIndex,
+        onSelected = { index ->
+            control.options.getOrNull(index)?.let { option -> onSelect(option.value) }
+        },
+        modifier = Modifier.fillMaxWidth(),
+        textStyle = EtaTheme.textStyles.footnote2.copy(
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        ),
+    )
+}
+
+/** COUI Slider 滑块：按 min/max/step 对齐，实时显示数值与单位。 */
+@Composable
+private fun SliderRow(
+    control: UiControlSpec,
+    selected: List<String>,
+    style: MarkdownStyle,
+    onValueChange: (String) -> Unit,
+) {
+    val span = (control.max - control.min).takeIf { it.isFinite() && it > 0f } ?: 1f
+    val step = control.step.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val current = selected.firstOrNull()?.toFloatOrNull()?.takeIf { it.isFinite() }
+        ?: control.min
+    // COUI steps 只计端点之间点数；仅当 step 能整除 span 时才用 steps 量化，
+    // 否则 steps=0 并在回调里按 step 吸附，避免档位与 min+k*step 错位。
+    val divisions = (span / step).roundToInt()
+    val useSteps = divisions in 1..1001 && abs(divisions * step - span) < 0.001f
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        EtaSlider(
+            value = current,
+            onValueChange = { next ->
+                val snapped = if (useSteps) {
+                    next
+                } else {
+                    control.min + ((next - control.min) / step).roundToInt() * step
+                }
+                onValueChange(formatSliderValue(snapped.coerceIn(control.min, control.max)))
+            },
+            modifier = Modifier.weight(1f),
+            valueRange = control.min..control.max,
+            steps = if (useSteps) divisions - 1 else 0,
+            contentDescription = control.label,
+        )
+        EtaText(
+            text = sliderLabel(current, control),
+            style = EtaTheme.textStyles.footnote2.copy(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = style.strongColor,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 单行 / 多行输入框：COUI TextField 输入行 + 卡片描边表面，占位符走主题次色。 */
+@Composable
+private fun TextInputRow(
+    control: UiControlSpec,
+    selected: List<String>,
+    style: MarkdownStyle,
+    onValueChange: (String) -> Unit,
+) {
+    val text = selected.firstOrNull().orEmpty()
+    val fieldShape = RoundedCornerShape(10.dp)
+    val placeholder = control.placeholder?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.rich_ui_input_placeholder)
+    TextField(
+        value = text,
+        onValueChange = onValueChange,
+        placeholder = placeholder,
+        minLines = if (control.multiline) 3 else 1,
+        maxLines = if (control.multiline) 6 else 1,
+        colors = CouiTextFieldDefaults.colors().copy(
+            text = style.textColor,
+            placeholder = style.secondaryColor,
+            cursor = EtaTheme.colors.primary,
+        ),
+        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 9.dp),
+        textStyle = TextStyle(fontSize = 13.sp, lineHeight = 19.sp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(fieldShape)
+            .background(style.quoteBackground, fieldShape)
+            .border(0.5.dp, style.subtleBorderColor, fieldShape),
+    )
+}
+
+private fun seedAnswers(spec: InteractiveUiSpec, into: MutableMap<String, List<String>>) {
+    spec.controls.forEach { control ->
+        val seeded = when (control.kind) {
+            UiControlKind.Radio -> {
+                control.defaultValue?.takeIf { it.isNotBlank() }?.let { listOf(it) }.orEmpty()
+            }
+            UiControlKind.Segmented -> {
+                // 分段控件视觉上恒有选中项，无默认值时种第一项，避免 UI 高亮与答案不一致。
+                control.defaultValue?.takeIf { it.isNotBlank() }?.let { listOf(it) }
+                    ?: control.options.firstOrNull()?.value?.let { listOf(it) }.orEmpty()
+            }
+            UiControlKind.Checkbox -> control.defaultValues.filter { it.isNotBlank() }
+            UiControlKind.Slider -> {
+                val raw = control.defaultValue
+                    ?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() }
+                    ?.coerceIn(control.min, control.max)
+                    ?: control.min
+                listOf(formatSliderValue(raw))
+            }
+            UiControlKind.TextInput -> {
+                control.defaultValue?.takeIf { it.isNotBlank() }?.let { listOf(it) }.orEmpty()
+            }
+            UiControlKind.Link -> emptyList()
+        }
+        if (seeded.isNotEmpty()) into[control.id] = seeded
+    }
+}
+
+private fun sliderLabel(value: Float, control: UiControlSpec): String {
+    val number = formatSliderValue(value)
+    val unit = control.unit?.trim()?.takeIf { it.isNotEmpty() }
+    return if (unit != null) "$number $unit" else number
+}
+
+private fun formatSliderValue(value: Float): String {
+    if (!value.isFinite()) return "0"
+    val rounded = value.roundToInt()
+    return if (abs(value - rounded) < 0.0001f) {
+        rounded.toString()
+    } else {
+        ((value * 100f).roundToInt() / 100f).toString()
+    }
+}
+

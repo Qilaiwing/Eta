@@ -1,0 +1,1154 @@
+package io.github.qilaiwing.eta.agent.manga
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.LruCache
+import io.github.qilaiwing.eta.ui.components.chat.DimensionCardStateStore
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+internal interface MangaDataSource {
+    suspend fun search(
+        query: String,
+        order: MangaSearchOrder = MangaSearchOrder.LATEST,
+        page: Int = 1,
+        scope: MangaSearchScope = MangaSearchScope.ALL,
+    ): MangaSearchPage
+
+    suspend fun browse(
+        category: MangaBrowseCategory = MangaBrowseCategory.ALL,
+        timeRange: MangaTimeRange = MangaTimeRange.ALL,
+        order: MangaSearchOrder = MangaSearchOrder.POPULAR,
+        page: Int = 1,
+    ): MangaSearchPage
+
+    suspend fun fetchAlbum(albumId: String): MangaAlbumDetail
+
+    suspend fun fetchChapter(chapterId: String, albumIdHint: String = ""): MangaChapterDetail
+
+    suspend fun testConnectivity(): MangaConnectivityResult
+
+    fun currentAccount(): MangaAccount? = null
+
+    val batchPager: MangaBatchPager? get() = null
+
+    suspend fun fetchFavorites(
+        page: Int = 1,
+        folderId: String = "0",
+        order: MangaFavoriteOrder = MangaFavoriteOrder.FAVORITED,
+    ): MangaFavoritesPage = throw MangaException(
+        MangaErrorCode.AUTH_REQUIRED,
+        "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号",
+    )
+
+    suspend fun setFavorite(
+        albumId: String,
+        desiredAdded: Boolean,
+    ): MangaFavoriteMutationResult = throw MangaException(
+        MangaErrorCode.AUTH_REQUIRED,
+        "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号",
+    )
+
+    suspend fun createFavoriteFolder(folderName: String): MangaFolderMutationResult = throw MangaException(
+        MangaErrorCode.AUTH_REQUIRED,
+        "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号",
+    )
+
+    suspend fun moveFavoriteToFolder(
+        albumId: String,
+        folderId: String,
+    ): MangaFolderMutationResult = throw MangaException(
+        MangaErrorCode.AUTH_REQUIRED,
+        "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号",
+    )
+
+    suspend fun deleteFavoriteFolder(folderId: String): MangaFolderMutationResult = throw MangaException(
+        MangaErrorCode.AUTH_REQUIRED,
+        "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号",
+    )
+
+    suspend fun dailyCheckin(): MangaCheckinResult = throw MangaException(
+        MangaErrorCode.AUTH_REQUIRED,
+        "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号",
+    )
+}
+
+internal class MangaRepository(
+    private val context: Context,
+    internal val client: JmClient,
+    val diskCache: MangaDiskCache,
+    val pageLoader: MangaPageLoader,
+    val coverLoader: MangaCoverLoader,
+    val accountStore: MangaAccountStore = MangaAccountStore.default(context),
+    private val cookieJar: JmCookieJar? = null,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) : MangaDataSource {
+
+    private val albumMemoryCache = LruCache<String, MangaAlbumDetail>(META_CACHE_MAX_ENTRIES)
+    private val chapterMemoryCache = LruCache<String, MangaChapterDetail>(META_CACHE_MAX_ENTRIES)
+    private val albumCacheTimestamps = ConcurrentHashMap<String, Long>()
+    private val chapterCacheTimestamps = ConcurrentHashMap<String, Long>()
+    private val sessionSyncLock = Any()
+    private val proactiveRefreshInFlight = AtomicBoolean(false)
+    private val lastProactiveAttemptMs = AtomicLong(0L)
+    private val verificationMutex = Mutex()
+    private val verificationFlightLock = Any()
+    private var verificationFlight: CompletableDeferred<Boolean>? = null
+    private val lastSessionVerifyAttemptMs = AtomicLong(0L)
+    private val lastSessionVerifySuccessMs = AtomicLong(0L)
+    private val lastSilentReloginAttemptMs = AtomicLong(0L)
+
+    private val _sessionValidatingFlow = MutableStateFlow(false)
+    /** 静默会话校验是否进行中（期间 UI 保留当前账号卡，不闪成未登录）。 */
+    val sessionValidatingFlow: StateFlow<Boolean> = _sessionValidatingFlow.asStateFlow()
+
+    private val _sessionNoticeFlow = MutableStateFlow<String?>(null)
+    /** 换域/跨节点恢复原因记录（诊断与状态提示，不含任何凭据）。 */
+    val sessionNoticeFlow: StateFlow<String?> = _sessionNoticeFlow.asStateFlow()
+
+    override val batchPager: MangaBatchPager = MangaBatchPager(this)
+
+    private fun syncConfig() {
+        client.applyConfig(MangaConfigStore.snapshot(context))
+    }
+
+    private fun requireAuthenticatedSession(): MangaSessionSnapshot {
+        val snapshot = synchronized(sessionSyncLock) {
+            if (accountStore.lastLoadFailure == MangaVaultLoadFailure.TRANSIENT_KEYSTORE_ERROR) {
+                accountStore.retryReloadFromDisk()
+            }
+            val session = accountStore.currentSession()
+            if (session == null) {
+                cookieJar?.clearAuthenticatedAvs()
+                null
+            } else {
+                if (cookieJar != null) {
+                    // 确保内存 CookieJar 的认证 AVS 与加密 Vault 当前会话严格一致（含冷启动与换域恢复）
+                    if (cookieJar.currentAuthenticatedAvs() != session.avsCookie) {
+                        cookieJar.setAuthenticatedAvs(session.avsCookie)
+                    }
+                    if (session.companionCookies.isNotEmpty()) {
+                        cookieJar.restoreCompanionCookies(
+                            cookies = session.companionCookies,
+                            expectedOrigin = session.apiOrigin.ifBlank { null },
+                        )
+                    }
+                }
+                if (session.apiOrigin.isNotBlank()) {
+                    client.pinPreferredApiOrigin(session.apiOrigin)
+                }
+                session
+            }
+        }
+        if (snapshot == null) {
+            val expired = accountStore.currentAccount()?.expired == true
+            val msg = if (expired) {
+                "禁漫登录状态已过期，请前往「设置 → Magic Room → 禁漫阅读器」重新登录"
+            } else {
+                "请先前往「设置 → Magic Room → 禁漫阅读器」登录禁漫账号"
+            }
+            throw MangaException(MangaErrorCode.AUTH_REQUIRED, msg)
+        }
+        return snapshot
+    }
+
+    /**
+     * 认证操作入口：会话已被标过期但加密 Vault 仍保留会话时，先走受控校验
+     * （单飞 + 节流，确认过期后含记住密码的静默重登）尝试自愈，恢复失败才抛 AUTH_REQUIRED，
+     * 不再见 expired 直接判死。无 Vault 会话（从未登录 / 已退出）时保持原抛错行为。
+     */
+    private suspend fun requireAuthenticatedSessionOrRecover(): MangaSessionSnapshot {
+        try {
+            return requireAuthenticatedSession()
+        } catch (e: MangaException) {
+            if (e.code != MangaErrorCode.AUTH_REQUIRED) throw e
+            val stored = accountStore.storedSessionSnapshot() ?: throw e
+            if (!stored.account.expired) throw e
+            verifySessionNow(force = false)
+            return requireAuthenticatedSession()
+        }
+    }
+
+    /** 登录弹窗关闭「记住密码」时立即清除已保存密码（不影响当前会话与 AVS）。 */
+    fun clearRememberedPassword() {
+        synchronized(sessionSyncLock) {
+            accountStore.clearRememberedPassword()
+        }
+    }
+
+    private fun handleConfirmedAuthRequired(expectedEpoch: Long) {
+        synchronized(sessionSyncLock) {
+            if (accountStore.markExpiredIfEpoch(expectedEpoch)) {
+                MangaRuntime.confirmActionStore.clear()
+                cookieJar?.clear()
+                client.pinPreferredApiOrigin(null)
+                clearMetaCaches()
+                batchPager.clear()
+            }
+        }
+    }
+
+    private fun validateConfirmAccount(expectedAccountUid: String, currentUid: String) {
+        val expected = expectedAccountUid.trim()
+        if (expected.isEmpty()) {
+            throw MangaException(
+                MangaErrorCode.CONFIRM_REQUIRED,
+                "该确认卡片缺少账号信息，已失效，请重新发起操作。",
+            )
+        }
+        val current = currentUid.trim()
+        if (current.isEmpty() || current != expected) {
+            throw MangaException(
+                MangaErrorCode.CONFIRM_REQUIRED,
+                "当前登录账号已变更，该确认操作已失效，请重新发起。",
+            )
+        }
+    }
+
+    private fun onAuthenticatedResponseObserved(
+        expectedEpoch: Long,
+        requestAvs: String,
+        fallbackAvs: String,
+        domain: String,
+        rotatedAvs: String?,
+    ) {
+        val cleanDomain = domain.trim()
+        val cleanRotated = rotatedAvs?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(sessionSyncLock) {
+            if (accountStore.currentEpoch() != expectedEpoch) return
+            val currentSession = accountStore.currentSession() ?: return
+            if (currentSession.epoch != expectedEpoch) return
+            // 并发请求已基于更新 AVS 完成轮换时，丢弃旧请求携带的 AVS/伴随 Cookie 快照，避免回退覆盖
+            if (currentSession.avsCookie != requestAvs) return
+            val effectiveAvs = cleanRotated ?: currentSession.avsCookie.ifBlank { fallbackAvs }
+            val companions = cookieJar?.exportCompanionCookies(cleanDomain.ifBlank { currentSession.apiOrigin })
+                ?: currentSession.companionCookies
+            val avsChanged = cleanRotated != null && cleanRotated != currentSession.avsCookie
+            val originChanged = cleanDomain.isNotEmpty() && cleanDomain != currentSession.apiOrigin
+            val companionsChanged = companions != currentSession.companionCookies
+            if (avsChanged) {
+                cookieJar?.setAuthenticatedAvs(effectiveAvs)
+            }
+            if (cleanDomain.isNotEmpty()) {
+                client.pinPreferredApiOrigin(cleanDomain)
+            }
+            if (avsChanged || originChanged || companionsChanged) {
+                accountStore.updateAvsIfEpoch(
+                    expectedEpoch = expectedEpoch,
+                    newAvs = effectiveAvs,
+                    apiOrigin = cleanDomain.takeIf { it.isNotEmpty() },
+                    companionCookies = companions,
+                )
+            }
+        }
+    }
+
+    private suspend fun maybeGentleProactiveRefresh(snapshot: MangaSessionSnapshot) {
+        // 以服务端最后确认有效的时刻 lastValidatedAt 为准（旧 Vault 无此字段为 0，视为到期先续一次）；
+        // account.updatedAt 会被本地轮换/标记动作改动，不能代表会话新鲜度。
+        val lastValidatedAt = snapshot.lastValidatedAt
+        val now = clockMs()
+        if (lastValidatedAt > 0L && now - lastValidatedAt < PROACTIVE_REFRESH_INTERVAL_MS) return
+        val prevAttempt = lastProactiveAttemptMs.get()
+        if (prevAttempt > 0L && now - prevAttempt < PROACTIVE_REFRESH_RETRY_COOLDOWN_MS) return
+        if (!proactiveRefreshInFlight.compareAndSet(false, true)) return
+        lastProactiveAttemptMs.set(now)
+        try {
+            refreshAccountForSnapshot(snapshot)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: MangaException) {
+            // 仅在探针确认为 AUTH_REQUIRED 时中断并标过期；网络/节点抖动静默忽略，绝不干扰主请求
+            if (e.code == MangaErrorCode.AUTH_REQUIRED) {
+                throw e
+            }
+        } catch (_: Throwable) {
+            // best-effort 续期，忽略临时异常
+        } finally {
+            proactiveRefreshInFlight.set(false)
+        }
+    }
+
+    private suspend fun <T> executeWithAuthenticatedSession(
+        allowProactiveRefresh: Boolean = true,
+        expectedAccountUid: String? = null,
+        block: suspend (
+            snapshot: MangaSessionSnapshot,
+            onAuthObserved: (domain: String, rotatedAvs: String?) -> Unit,
+        ) -> T,
+    ): T {
+        syncConfig()
+        var retriedAfterAuthFailure = false
+        while (true) {
+            // 已标过期但 Vault 仍有会话时先受控校验（含静默重登）自愈，再决定是否抛错
+            val initial = requireAuthenticatedSessionOrRecover()
+            if (expectedAccountUid != null) {
+                validateConfirmAccount(expectedAccountUid, initial.account.uid)
+            }
+            if (allowProactiveRefresh && !retriedAfterAuthFailure) {
+                maybeGentleProactiveRefresh(initial)
+            }
+            val active = requireAuthenticatedSession()
+            if (expectedAccountUid != null) {
+                validateConfirmAccount(expectedAccountUid, active.account.uid)
+            }
+            try {
+                return block(active) { domain, rotatedAvs ->
+                    onAuthenticatedResponseObserved(
+                        expectedEpoch = active.epoch,
+                        requestAvs = active.avsCookie,
+                        fallbackAvs = active.avsCookie,
+                        domain = domain,
+                        rotatedAvs = rotatedAvs,
+                    )
+                }
+            } catch (e: MangaException) {
+                // 客户端内部探针已确认会话有效并可能轮换 AVS 时以 DOMAIN_UNAVAILABLE 抛出：
+                // 同样属于「401 复核恢复」，用新会话重试一次原操作；真正的节点不可用不重试。
+                if (e.code == MangaErrorCode.DOMAIN_UNAVAILABLE && !retriedAfterAuthFailure) {
+                    val current = accountStore.currentSession()
+                    if (
+                        current != null &&
+                        current.account.uid == active.account.uid &&
+                        (current.avsCookie != active.avsCookie ||
+                            e.message == MANGA_SESSION_NOT_SYNCED_MESSAGE)
+                    ) {
+                        retriedAfterAuthFailure = true
+                        continue
+                    }
+                    throw e
+                }
+                if (e.code != MangaErrorCode.AUTH_REQUIRED) throw e
+                // 期间已登出 / 换号（epoch 变化）：仅当当前仍是同一账号的有效会话才允许重试，
+                // 绝不在新账号名下重放旧操作；确认类操作另有 expectedAccountUid 复核兜底。
+                if (accountStore.currentEpoch() != active.epoch) {
+                    val current = accountStore.currentSession()
+                    if (
+                        !retriedAfterAuthFailure &&
+                        current != null &&
+                        current.account.uid == active.account.uid
+                    ) {
+                        retriedAfterAuthFailure = true
+                        continue
+                    }
+                    throw e
+                }
+                // 单次业务 401 / 换域失败绝不直接判死：交由受控权威域 + 跨可信域校验裁决
+                // （确认过期时含记住密码的静默重登，成功会递增 epoch 但 uid 不变）。
+                verifySessionNow(force = true)
+                val nowAccount = accountStore.currentAccount()
+                if (nowAccount == null || nowAccount.expired || nowAccount.uid != active.account.uid) {
+                    throw e
+                }
+                if (retriedAfterAuthFailure) {
+                    // 已重试过一次仍 401、但会话经复核有效：返回非 AUTH_REQUIRED 的节点故障，
+                    // 避免工具/UI 误导用户重新登录，也绝不无限重试。
+                    throw MangaException(
+                        MangaErrorCode.DOMAIN_UNAVAILABLE,
+                        MANGA_SESSION_NOT_SYNCED_MESSAGE,
+                        e,
+                    )
+                }
+                // 会话经复核恢复（轮换 AVS 或静默重登）：用新会话快照重试一次原操作
+                retriedAfterAuthFailure = true
+            }
+        }
+    }
+
+    /**
+     * 会话统一校验入口（供设置页 ON_RESUME 静默校验、手动刷新、登录后确认与业务复核共用）。
+     *
+     * 特性：
+     * - Single-flight：`Mutex` 合并并发校验，且锁内二次节流检查，杜绝并发风暴；
+     * - 节流：成功后 [MangaSessionPolicy.VERIFY_THROTTLE_MS]（5 分钟）内非强制请求直接跳过；
+     *   不可判定失败后经 60s 冷却再试，不刷爆接口；
+     * - 三态结果：`Valid` 原地按 epoch 轮换 AVS/资料/伴随 Cookie（必要时从过期标记恢复为已登录）；
+     *   `ConfirmedExpired` 先以记住的密码静默重登（60s 最小间隔、epoch 守卫、uid 须一致），
+     *   自愈失败才将公开状态标为过期（加密 Vault 保留凭据，显式退出才删除）；
+     *   `Inconclusive`（超时/5xx/WAF/解析异常）完全不改动登录态。
+     *
+     * 返回当前会话是否处于有效（非过期）状态。
+     */
+    suspend fun verifySessionNow(force: Boolean = false): Boolean {
+        if (accountStore.lastLoadFailure == MangaVaultLoadFailure.TRANSIENT_KEYSTORE_ERROR) {
+            synchronized(sessionSyncLock) { accountStore.retryReloadFromDisk() }
+        }
+        val initial = accountStore.storedSessionSnapshot() ?: return false
+        if (
+            MangaSessionPolicy.isWithinThrottle(
+                nowMs = clockMs(),
+                lastAttemptMs = lastSessionVerifyAttemptMs.get(),
+                lastSuccessMs = lastSessionVerifySuccessMs.get(),
+                force = force,
+            )
+        ) {
+            return !initial.account.expired
+        }
+
+        val flight: CompletableDeferred<Boolean>
+        val owner: Boolean
+        synchronized(verificationFlightLock) {
+            val active = verificationFlight
+            if (active != null) {
+                flight = active
+                owner = false
+            } else {
+                val created = CompletableDeferred<Boolean>()
+                verificationFlight = created
+                flight = created
+                owner = true
+            }
+        }
+        if (!owner) {
+            // Single-flight：并发校验（含 force）合并到同一在途任务，避免并发风暴与重复轮换 AVS
+            return flight.await()
+        }
+        return try {
+            val result = runSessionVerification(force)
+            flight.complete(result)
+            result
+        } catch (t: Throwable) {
+            flight.completeExceptionally(t)
+            throw t
+        } finally {
+            synchronized(verificationFlightLock) {
+                if (verificationFlight === flight) verificationFlight = null
+            }
+        }
+    }
+
+    private suspend fun runSessionVerification(force: Boolean): Boolean {
+        return verificationMutex.withLock {
+            if (accountStore.lastLoadFailure == MangaVaultLoadFailure.TRANSIENT_KEYSTORE_ERROR) {
+                synchronized(sessionSyncLock) { accountStore.retryReloadFromDisk() }
+            }
+            val stored = accountStore.storedSessionSnapshot() ?: return@withLock false
+            if (
+                MangaSessionPolicy.isWithinThrottle(
+                    nowMs = clockMs(),
+                    lastAttemptMs = lastSessionVerifyAttemptMs.get(),
+                    lastSuccessMs = lastSessionVerifySuccessMs.get(),
+                    force = force,
+                )
+            ) {
+                return@withLock !stored.account.expired
+            }
+
+            lastSessionVerifyAttemptMs.set(clockMs())
+            _sessionValidatingFlow.value = true
+            try {
+                syncConfig()
+                when (val verification = client.verifySession(stored)) {
+                    is JmSessionVerification.Valid -> {
+                        val applied = applyVerifiedSession(stored, verification.result)
+                        if (applied) {
+                            lastSessionVerifySuccessMs.set(clockMs())
+                            _sessionNoticeFlow.value = when {
+                                stored.apiOrigin.isNotBlank() && stored.apiOrigin != verification.result.domain ->
+                                    "已在可信节点 ${verification.result.domain} 恢复会话（原记录域 ${stored.apiOrigin} 已切换或暂不可用）"
+                                stored.account.expired ->
+                                    "已通过服务端验证恢复登录会话（${verification.result.domain}）"
+                                else -> null
+                            }
+                            true
+                        } else {
+                            // 期间发生显式登出或换号：绝不覆盖新状态
+                            accountStore.currentSession() != null
+                        }
+                    }
+                    is JmSessionVerification.ConfirmedExpired -> {
+                        // AVS 已被服务端确认失效：先用记住的密码静默重登自愈，失败才标过期
+                        when (attemptSilentRelogin(stored)) {
+                            SilentReloginOutcome.RECOVERED -> {
+                                lastSessionVerifySuccessMs.set(clockMs())
+                                _sessionNoticeFlow.value = "会话已过期，已用记住的密码静默重新登录恢复"
+                                true
+                            }
+                            SilentReloginOutcome.SESSION_CHANGED -> {
+                                // 期间已登出或换号：绝不覆盖新状态，以当前会话为准
+                                accountStore.currentSession() != null
+                            }
+                            SilentReloginOutcome.CREDENTIAL_REJECTED -> {
+                                synchronized(sessionSyncLock) {
+                                    if (accountStore.currentEpoch() == stored.epoch) {
+                                        _sessionNoticeFlow.value =
+                                            "记住的密码已被服务端拒绝，已清除保存的密码，请手动重新登录"
+                                        handleConfirmedAuthRequired(stored.epoch)
+                                    }
+                                }
+                                false
+                            }
+                            SilentReloginOutcome.ACCOUNT_MISMATCH -> {
+                                synchronized(sessionSyncLock) {
+                                    if (accountStore.currentEpoch() == stored.epoch) {
+                                        _sessionNoticeFlow.value =
+                                            "记住的凭据与当前账号不一致，已清除保存的密码，请手动重新登录"
+                                        handleConfirmedAuthRequired(stored.epoch)
+                                    }
+                                }
+                                false
+                            }
+                            SilentReloginOutcome.TRANSIENT_FAILURE -> {
+                                synchronized(sessionSyncLock) {
+                                    if (accountStore.currentEpoch() == stored.epoch) {
+                                        _sessionNoticeFlow.value =
+                                            "会话已过期，静默重登暂未成功（网络或节点不可用），已保留记住的密码稍后重试"
+                                        handleConfirmedAuthRequired(stored.epoch)
+                                    }
+                                }
+                                false
+                            }
+                            SilentReloginOutcome.NOT_ATTEMPTED -> {
+                                synchronized(sessionSyncLock) {
+                                    if (accountStore.currentEpoch() == stored.epoch) {
+                                        _sessionNoticeFlow.value = verification.reason
+                                        handleConfirmedAuthRequired(stored.epoch)
+                                    }
+                                }
+                                false
+                            }
+                        }
+                    }
+                    is JmSessionVerification.Inconclusive -> {
+                        // 保留原会话与加密 AVS，不改变 expired 标记
+                        !stored.account.expired
+                    }
+                }
+            } finally {
+                _sessionValidatingFlow.value = false
+            }
+        }
+    }
+
+    private enum class SilentReloginOutcome {
+        RECOVERED,
+        NOT_ATTEMPTED,
+        CREDENTIAL_REJECTED,
+        ACCOUNT_MISMATCH,
+        TRANSIENT_FAILURE,
+        SESSION_CHANGED,
+    }
+
+    /**
+     * 会话被服务端确认过期后的静默重登自愈：
+     * - 无记住的凭据或距上次静默尝试不足 [SILENT_RELOGIN_MIN_INTERVAL_MS] 时不尝试；
+     * - 成功且 uid 与原账号一致才无缝恢复（saveSession 递增 epoch，旧在途请求自动失效，
+     *   同账号确认卡片不清理）；uid 不一致绝不采纳新会话，并清除保存的密码；
+     * - 凭据被服务端明确拒绝（AUTH_ERROR / AUTH_REQUIRED / INVALID_ARGUMENT）时清除已存密码防锁号；
+     * - 网络 / 节点等瞬态失败保留凭据，标过期后下次校验再试；
+     * - 全程 epoch 守卫：期间登出或换号则放弃结果并把内存 CookieJar 还原为当前会话。
+     */
+    private suspend fun attemptSilentRelogin(stored: MangaSessionSnapshot): SilentReloginOutcome {
+        val credentials = accountStore.rememberedCredentialsIfEpoch(stored.epoch)
+            ?: return SilentReloginOutcome.NOT_ATTEMPTED
+        val now = clockMs()
+        val prevAttempt = lastSilentReloginAttemptMs.get()
+        if (prevAttempt > 0L && now - prevAttempt < SILENT_RELOGIN_MIN_INTERVAL_MS) {
+            return SilentReloginOutcome.NOT_ATTEMPTED
+        }
+        if (!lastSilentReloginAttemptMs.compareAndSet(prevAttempt, now)) {
+            return SilentReloginOutcome.NOT_ATTEMPTED
+        }
+        val result = try {
+            client.login(credentials.username, credentials.password)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: MangaException) {
+            return when (e.code) {
+                MangaErrorCode.AUTH_ERROR,
+                MangaErrorCode.AUTH_REQUIRED,
+                MangaErrorCode.INVALID_ARGUMENT -> {
+                    runCatching { accountStore.clearRememberedPasswordIfEpoch(stored.epoch) }
+                    SilentReloginOutcome.CREDENTIAL_REJECTED
+                }
+                else -> SilentReloginOutcome.TRANSIENT_FAILURE
+            }
+        } catch (_: Throwable) {
+            return SilentReloginOutcome.TRANSIENT_FAILURE
+        }
+        return try {
+            synchronized(sessionSyncLock) {
+                if (accountStore.currentEpoch() != stored.epoch) {
+                    // client.login 成功时已改写内存 CookieJar；会话已切换则还原为当前会话，绝不污染
+                    restoreCookieJarToCurrentSessionLocked()
+                    return@synchronized SilentReloginOutcome.SESSION_CHANGED
+                }
+                val storedUid = stored.account.uid.trim()
+                if (storedUid.isEmpty() || result.account.uid.trim() != storedUid) {
+                    runCatching { accountStore.clearRememberedPasswordIfEpoch(stored.epoch) }
+                    SilentReloginOutcome.ACCOUNT_MISMATCH
+                } else {
+                    accountStore.saveSession(
+                        account = result.account,
+                        avsCookie = result.avs,
+                        apiOrigin = result.domain,
+                        companionCookies = result.companionCookies,
+                        rememberedUsername = credentials.username,
+                        rememberedPassword = credentials.password,
+                    )
+                    val savedOrigin = accountStore.currentApiOrigin()
+                    val savedCompanions = accountStore.currentCompanionCookies()
+                    cookieJar?.clear()
+                    cookieJar?.setAuthenticatedAvs(result.avs)
+                    if (savedCompanions.isNotEmpty()) {
+                        cookieJar?.restoreCompanionCookies(
+                            cookies = savedCompanions,
+                            expectedOrigin = savedOrigin.ifBlank { null },
+                        )
+                    }
+                    client.pinPreferredApiOrigin(savedOrigin.ifBlank { null })
+                    SilentReloginOutcome.RECOVERED
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // 落盘等本地失败：保留记住的凭据，标过期后下次再试
+            SilentReloginOutcome.TRANSIENT_FAILURE
+        }
+    }
+
+    /** 调用方须持有 sessionSyncLock：把内存 CookieJar 与首选域还原为当前 Vault 会话（无会话则清空）。 */
+    private fun restoreCookieJarToCurrentSessionLocked() {
+        val current = accountStore.currentSession()
+        cookieJar?.clear()
+        if (current == null) {
+            client.pinPreferredApiOrigin(null)
+            return
+        }
+        cookieJar?.setAuthenticatedAvs(current.avsCookie)
+        if (current.companionCookies.isNotEmpty()) {
+            cookieJar?.restoreCompanionCookies(
+                cookies = current.companionCookies,
+                expectedOrigin = current.apiOrigin.ifBlank { null },
+            )
+        }
+        client.pinPreferredApiOrigin(current.apiOrigin.ifBlank { null })
+    }
+
+    private fun applyVerifiedSession(
+        snapshot: MangaSessionSnapshot,
+        result: JmLoginResult,
+    ): Boolean {
+        return synchronized(sessionSyncLock) {
+            if (accountStore.currentEpoch() != snapshot.epoch) return@synchronized false
+            val current = accountStore.currentSession()
+            val currentRotatedConcurrently = current != null &&
+                current.epoch == snapshot.epoch &&
+                current.avsCookie != snapshot.avsCookie
+            val avsToSave = if (currentRotatedConcurrently) current!!.avsCookie else result.avs
+            val originToSave = if (currentRotatedConcurrently) current!!.apiOrigin else result.domain
+            val companionsToSave = if (currentRotatedConcurrently) current!!.companionCookies else result.companionCookies
+            val accepted = accountStore.saveSessionIfEpoch(
+                expectedEpoch = snapshot.epoch,
+                account = result.account,
+                avsCookie = avsToSave,
+                apiOrigin = originToSave,
+                companionCookies = companionsToSave,
+            )
+            if (accepted) {
+                cookieJar?.setAuthenticatedAvs(avsToSave)
+                val cleanedCompanions = accountStore.storedSessionSnapshot()?.companionCookies
+                    ?: companionsToSave
+                if (cleanedCompanions.isNotEmpty()) {
+                    cookieJar?.restoreCompanionCookies(
+                        cookies = cleanedCompanions,
+                        expectedOrigin = originToSave.ifBlank { null },
+                    )
+                }
+                if (originToSave.isNotBlank()) {
+                    client.pinPreferredApiOrigin(originToSave)
+                }
+            }
+            accepted
+        }
+    }
+
+    override fun currentAccount(): MangaAccount? = accountStore.currentAccount()
+
+    /**
+     * 显式登录。[rememberPassword] 为 true 时用户名与密码经 Keystore AES-GCM 加密后
+     * 与会话同存一个 Vault，供会话过期时静默重登；为 false 时密码不落盘，
+     * 且覆盖清除此前保存的密码。
+     */
+    suspend fun login(
+        username: String,
+        password: String,
+        rememberPassword: Boolean = true,
+    ): MangaAccount {
+        syncConfig()
+        val result = client.login(username, password)
+        return synchronized(sessionSyncLock) {
+            val prev = accountStore.currentAccount()
+            val saved = accountStore.saveSession(
+                account = result.account,
+                avsCookie = result.avs,
+                apiOrigin = result.domain,
+                companionCookies = result.companionCookies,
+                rememberedUsername = if (rememberPassword) username.trim() else "",
+                rememberedPassword = if (rememberPassword) password else "",
+            )
+            val savedOrigin = accountStore.currentApiOrigin()
+            val savedCompanions = accountStore.currentCompanionCookies()
+            cookieJar?.clear()
+            cookieJar?.setAuthenticatedAvs(result.avs)
+            if (savedCompanions.isNotEmpty()) {
+                cookieJar?.restoreCompanionCookies(
+                    cookies = savedCompanions,
+                    expectedOrigin = savedOrigin.ifBlank { null },
+                )
+            }
+            client.pinPreferredApiOrigin(savedOrigin.ifBlank { null })
+            _sessionNoticeFlow.value = null
+            lastSessionVerifyAttemptMs.set(clockMs())
+            lastSessionVerifySuccessMs.set(clockMs())
+            lastSilentReloginAttemptMs.set(0L)
+            // Invariant: logout() is the only path calling accountStore.clear() and already bumps epoch.
+            if (prev != null && (prev.uid != saved.uid || prev.username != saved.username)) {
+                MangaRuntime.confirmActionStore.clear()
+                clearMetaCaches()
+                batchPager.clear()
+                DimensionCardStateStore.clearMangaSession()
+            }
+            saved
+        }
+    }
+
+    suspend fun refreshAccount(markExpiredOnAuthFailure: Boolean = true): MangaAccount {
+        syncConfig()
+        val snapshot = requireAuthenticatedSessionOrRecover()
+        return refreshAccountForSnapshot(
+            snapshot = snapshot,
+            markExpiredOnAuthFailure = markExpiredOnAuthFailure,
+        )
+    }
+
+    private suspend fun refreshAccountForSnapshot(
+        snapshot: MangaSessionSnapshot,
+        markExpiredOnAuthFailure: Boolean = true,
+    ): MangaAccount {
+        val result = try {
+            client.refreshAccount(
+                existingAvs = snapshot.avsCookie,
+                updateCookieJar = false,
+            )
+        } catch (e: MangaException) {
+            if (e.code == MangaErrorCode.AUTH_REQUIRED && markExpiredOnAuthFailure) {
+                verifySessionNow(force = true)
+                val nowAccount = accountStore.currentAccount()
+                if (nowAccount != null && !nowAccount.expired) {
+                    // 复核轮换 AVS（epoch 不变）或静默重登（epoch 递增）恢复的都是同一账号时直接返回；
+                    // 期间换成其它账号则绝不冒充原操作结果。
+                    if (nowAccount.uid == snapshot.account.uid) return nowAccount
+                    throw e
+                }
+                if (nowAccount?.expired != true) {
+                    // 网络/5xx/WAF 不可判定：不标记过期，也不向用户谎报“登录已过期”
+                    throw MangaException(MangaErrorCode.DOMAIN_UNAVAILABLE, "会话状态暂未确认，请稍后重试", e)
+                }
+            }
+            throw e
+        }
+        val saved = synchronized(sessionSyncLock) {
+            val current = accountStore.currentSession()
+            val currentRotatedConcurrently = current != null &&
+                current.epoch == snapshot.epoch &&
+                current.avsCookie != snapshot.avsCookie
+            val companions = cookieJar?.exportCompanionCookies(result.domain)
+                ?: snapshot.companionCookies
+            val avsToSave = if (currentRotatedConcurrently) current!!.avsCookie else result.avs
+            val originToSave = if (currentRotatedConcurrently) current!!.apiOrigin else result.domain
+            val companionsToSave = if (currentRotatedConcurrently) current!!.companionCookies else companions
+            val accepted = accountStore.saveSessionIfEpoch(
+                expectedEpoch = snapshot.epoch,
+                account = result.account,
+                avsCookie = avsToSave,
+                apiOrigin = originToSave,
+                companionCookies = companionsToSave,
+            )
+            if (!accepted) {
+                // 期间已登出或切换会话：若当前无有效会话立即清 CookieJar；若已登录新会话则保留新会话 AVS 与伴随 Cookie
+                val latestSession = accountStore.currentSession()
+                cookieJar?.clear()
+                if (latestSession != null) {
+                    cookieJar?.setAuthenticatedAvs(latestSession.avsCookie)
+                    if (latestSession.companionCookies.isNotEmpty()) {
+                        cookieJar?.restoreCompanionCookies(
+                            cookies = latestSession.companionCookies,
+                            expectedOrigin = latestSession.apiOrigin.ifBlank { null },
+                        )
+                    }
+                }
+                null
+            } else {
+                cookieJar?.setAuthenticatedAvs(avsToSave)
+                val savedOrigin = accountStore.currentApiOrigin()
+                if (savedOrigin.isNotBlank()) {
+                    client.pinPreferredApiOrigin(savedOrigin)
+                }
+                accountStore.currentAccount() ?: result.account
+            }
+        }
+        if (saved == null) {
+            throw MangaException(
+                MangaErrorCode.AUTH_REQUIRED,
+                "禁漫登录状态已变更，请重新登录禁漫账号",
+            )
+        }
+        return saved
+    }
+
+    suspend fun logout() {
+        DimensionCardStateStore.clearMangaSession()
+        withContext(NonCancellable + Dispatchers.IO) {
+            synchronized(sessionSyncLock) {
+                MangaRuntime.confirmActionStore.clear()
+                accountStore.clear()
+                cookieJar?.clear()
+                client.pinPreferredApiOrigin(null)
+                _sessionNoticeFlow.value = null
+                lastSessionVerifyAttemptMs.set(0L)
+                lastSessionVerifySuccessMs.set(0L)
+                lastSilentReloginAttemptMs.set(0L)
+                clearMetaCaches()
+                batchPager.clear()
+            }
+        }
+    }
+
+    override suspend fun fetchFavorites(
+        page: Int,
+        folderId: String,
+        order: MangaFavoriteOrder,
+    ): MangaFavoritesPage = executeWithAuthenticatedSession { _, onAuthObserved ->
+        client.fetchFavorites(
+            page = page,
+            folderId = folderId,
+            order = order,
+            onAuthObserved = onAuthObserved,
+        )
+    }
+
+    override suspend fun setFavorite(
+        albumId: String,
+        desiredAdded: Boolean,
+    ): MangaFavoriteMutationResult = executeWithAuthenticatedSession { _, onAuthObserved ->
+        client.setFavorite(
+            albumId = albumId,
+            desiredAdded = desiredAdded,
+            onAuthObserved = onAuthObserved,
+        )
+    }
+
+    suspend fun setFavoriteConfirmed(
+        albumId: String,
+        desiredAdded: Boolean,
+        expectedAccountUid: String,
+    ): MangaFavoriteMutationResult = executeWithAuthenticatedSession(
+        expectedAccountUid = expectedAccountUid,
+    ) { _, onAuthObserved ->
+        client.setFavorite(
+            albumId = albumId,
+            desiredAdded = desiredAdded,
+            onAuthObserved = onAuthObserved,
+        )
+    }
+
+    override suspend fun createFavoriteFolder(folderName: String): MangaFolderMutationResult =
+        executeWithAuthenticatedSession { _, onAuthObserved ->
+            client.createFavoriteFolder(
+                folderName = folderName,
+                onAuthObserved = onAuthObserved,
+            )
+        }
+
+    override suspend fun moveFavoriteToFolder(
+        albumId: String,
+        folderId: String,
+    ): MangaFolderMutationResult = executeWithAuthenticatedSession { _, onAuthObserved ->
+        client.moveFavoriteToFolder(
+            albumId = albumId,
+            folderId = folderId,
+            onAuthObserved = onAuthObserved,
+        )
+    }
+
+    override suspend fun deleteFavoriteFolder(folderId: String): MangaFolderMutationResult =
+        executeWithAuthenticatedSession { _, onAuthObserved ->
+            client.deleteFavoriteFolder(
+                folderId = folderId,
+                onAuthObserved = onAuthObserved,
+            )
+        }
+
+    suspend fun deleteFavoriteFolderConfirmed(
+        folderId: String,
+        expectedAccountUid: String,
+    ): MangaFolderMutationResult = executeWithAuthenticatedSession(
+        expectedAccountUid = expectedAccountUid,
+    ) { _, onAuthObserved ->
+        client.deleteFavoriteFolder(
+            folderId = folderId,
+            onAuthObserved = onAuthObserved,
+        )
+    }
+
+    override suspend fun dailyCheckin(): MangaCheckinResult =
+        executeWithAuthenticatedSession { snapshot, onAuthObserved ->
+            client.dailyCheckin(
+                userId = snapshot.account.uid,
+                onAuthObserved = onAuthObserved,
+            )
+        }
+
+    override suspend fun search(
+        query: String,
+        order: MangaSearchOrder,
+        page: Int,
+        scope: MangaSearchScope,
+    ): MangaSearchPage {
+        syncConfig()
+        return client.search(query = query, order = order, page = page, scope = scope)
+    }
+
+    override suspend fun browse(
+        category: MangaBrowseCategory,
+        timeRange: MangaTimeRange,
+        order: MangaSearchOrder,
+        page: Int,
+    ): MangaSearchPage {
+        syncConfig()
+        return client.browse(
+            category = category,
+            timeRange = timeRange,
+            order = order,
+            page = page,
+        )
+    }
+
+    suspend fun fetchPageImageBytesForExport(
+        chapter: MangaChapterDetail,
+        pageIndex: Int,
+        writeBackToCache: Boolean = false,
+    ): Pair<ByteArray, Boolean> {
+        val imageName = chapter.images.getOrNull(pageIndex)
+            ?: throw MangaException(MangaErrorCode.NOT_FOUND, "页码越界：$pageIndex")
+        val versionTag = "s${chapter.scrambleId}_t${chapter.addTime}"
+        val cached = diskCache.getPage(chapter.chapterId, pageIndex, imageName, versionTag)
+        if (cached != null) {
+            return cached to true
+        }
+        syncConfig()
+        val fetched = client.fetchPageImageBytes(chapter.chapterId, imageName)
+        if (writeBackToCache) {
+            diskCache.putPage(chapter.chapterId, pageIndex, imageName, versionTag, fetched)
+        }
+        return fetched to false
+    }
+
+    fun cacheVerifiedPageBytes(
+        chapter: MangaChapterDetail,
+        pageIndex: Int,
+        bytes: ByteArray,
+    ) {
+        val imageName = chapter.images.getOrNull(pageIndex) ?: return
+        val versionTag = "s${chapter.scrambleId}_t${chapter.addTime}"
+        diskCache.putPage(chapter.chapterId, pageIndex, imageName, versionTag, bytes)
+    }
+
+    fun evictCorruptPageBytes(
+        chapter: MangaChapterDetail,
+        pageIndex: Int,
+    ) {
+        val imageName = chapter.images.getOrNull(pageIndex) ?: return
+        diskCache.removePage(chapter.chapterId, pageIndex, imageName)
+    }
+
+    override suspend fun fetchAlbum(albumId: String): MangaAlbumDetail {
+        val cleanId = albumId.trim()
+        getCachedAlbum(cleanId)?.let { return it }
+        syncConfig()
+        return client.fetchAlbum(cleanId).also { detail ->
+            putCachedAlbum(cleanId, detail)
+        }
+    }
+
+    suspend fun refreshAlbum(albumId: String): MangaAlbumDetail {
+        val cleanId = albumId.trim()
+        albumMemoryCache.remove(cleanId)
+        albumCacheTimestamps.remove(cleanId)
+        return fetchAlbum(cleanId)
+    }
+
+    override suspend fun fetchChapter(
+        chapterId: String,
+        albumIdHint: String,
+    ): MangaChapterDetail {
+        val cleanId = chapterId.trim()
+        val cleanHint = albumIdHint.trim()
+        getCachedChapter(cleanId)?.let { cached ->
+            return if (cleanHint.isNotEmpty() && cached.albumId != cleanHint) {
+                cached.copy(albumId = cleanHint).also { updated ->
+                    putCachedChapter(cleanId, updated)
+                }
+            } else {
+                cached
+            }
+        }
+        syncConfig()
+        return client.fetchChapter(cleanId, cleanHint).also { detail ->
+            putCachedChapter(cleanId, detail)
+        }
+    }
+
+    suspend fun refreshChapter(chapterId: String, albumIdHint: String = ""): MangaChapterDetail {
+        val cleanId = chapterId.trim()
+        chapterMemoryCache.remove(cleanId)
+        chapterCacheTimestamps.remove(cleanId)
+        return fetchChapter(cleanId, albumIdHint)
+    }
+
+    private fun getCachedAlbum(albumId: String): MangaAlbumDetail? {
+        val cached = albumMemoryCache.get(albumId) ?: run {
+            albumCacheTimestamps.remove(albumId)
+            return null
+        }
+        val cachedAt = albumCacheTimestamps[albumId] ?: 0L
+        if (clockMs() - cachedAt >= META_CACHE_TTL_MS) {
+            albumMemoryCache.remove(albumId)
+            albumCacheTimestamps.remove(albumId)
+            return null
+        }
+        return cached
+    }
+
+    private fun putCachedAlbum(albumId: String, detail: MangaAlbumDetail) {
+        albumMemoryCache.put(albumId, detail)
+        albumCacheTimestamps[albumId] = clockMs()
+        pruneCacheTimestamps(albumMemoryCache, albumCacheTimestamps)
+    }
+
+    private fun getCachedChapter(chapterId: String): MangaChapterDetail? {
+        val cached = chapterMemoryCache.get(chapterId) ?: run {
+            chapterCacheTimestamps.remove(chapterId)
+            return null
+        }
+        val cachedAt = chapterCacheTimestamps[chapterId] ?: 0L
+        if (clockMs() - cachedAt >= META_CACHE_TTL_MS) {
+            chapterMemoryCache.remove(chapterId)
+            chapterCacheTimestamps.remove(chapterId)
+            return null
+        }
+        return cached
+    }
+
+    private fun putCachedChapter(chapterId: String, detail: MangaChapterDetail) {
+        chapterMemoryCache.put(chapterId, detail)
+        chapterCacheTimestamps[chapterId] = clockMs()
+        pruneCacheTimestamps(chapterMemoryCache, chapterCacheTimestamps)
+    }
+
+    private fun pruneCacheTimestamps(cache: LruCache<String, *>, timestamps: ConcurrentHashMap<String, Long>) {
+        if (timestamps.size > META_CACHE_MAX_ENTRIES * 2) {
+            val snapshot = cache.snapshot().keys
+            timestamps.keys.retainAll(snapshot)
+        }
+    }
+
+    private fun clearMetaCaches() {
+        albumMemoryCache.evictAll()
+        chapterMemoryCache.evictAll()
+        albumCacheTimestamps.clear()
+        chapterCacheTimestamps.clear()
+    }
+
+    override suspend fun testConnectivity(): MangaConnectivityResult {
+        syncConfig()
+        return client.testConnectivity()
+    }
+
+    suspend fun loadCover(albumId: String): Bitmap? {
+        syncConfig()
+        return coverLoader.loadCover(albumId)
+    }
+
+    suspend fun loadPage(
+        chapter: MangaChapterDetail,
+        pageIndex: Int,
+        maxOutputWidthPx: Int = MangaPageLoader.DEFAULT_MAX_WIDTH_PX,
+        forceReload: Boolean = false,
+    ): Bitmap {
+        syncConfig()
+        return pageLoader.loadPage(
+            chapter = chapter,
+            pageIndex = pageIndex,
+            maxOutputWidthPx = maxOutputWidthPx,
+            forceReload = forceReload,
+        )
+    }
+
+    fun prefetchAround(chapter: MangaChapterDetail, centerIndex: Int) {
+        syncConfig()
+        pageLoader.prefetchAround(chapter, centerIndex)
+    }
+
+    fun cancelPrefetch() {
+        pageLoader.cancelPrefetch()
+    }
+
+    fun usedCacheBytes(): Long = diskCache.usedBytes()
+
+    fun retryRestoreSessionFromStore(): Boolean = synchronized(sessionSyncLock) {
+        val restored = accountStore.retryReloadFromDisk()
+        if (restored) {
+            val session = accountStore.currentSession()
+            if (session != null) {
+                cookieJar?.clear()
+                cookieJar?.setAuthenticatedAvs(session.avsCookie)
+                if (session.companionCookies.isNotEmpty()) {
+                    cookieJar?.restoreCompanionCookies(
+                        cookies = session.companionCookies,
+                        expectedOrigin = session.apiOrigin.ifBlank { null },
+                    )
+                }
+                if (session.apiOrigin.isNotBlank()) {
+                    client.pinPreferredApiOrigin(session.apiOrigin)
+                }
+            }
+        }
+        restored
+    }
+
+    internal fun cachedMetaCounts(): Pair<Int, Int> =
+        albumMemoryCache.size() to chapterMemoryCache.size()
+
+    fun clearAllCaches() {
+        clearMetaCaches()
+        pageLoader.clearMemoryCache()
+        coverLoader.clearMemoryCache()
+        diskCache.clearAll()
+        batchPager.clear()
+    }
+
+    companion object {
+        private const val META_CACHE_MAX_ENTRIES = 64
+        internal const val META_CACHE_TTL_MS = 5L * 60L * 1000L
+        /** 主动续期阈值：距 lastValidatedAt 超过 30 分钟的认证操作先温和续期一次。 */
+        internal const val PROACTIVE_REFRESH_INTERVAL_MS = 30L * 60L * 1000L
+        private const val PROACTIVE_REFRESH_RETRY_COOLDOWN_MS = 5L * 60L * 1000L
+
+        /** 静默重登最小间隔，防止确认过期后被轮询反复用记住的密码撞登录接口。 */
+        internal const val SILENT_RELOGIN_MIN_INTERVAL_MS = 60L * 1000L
+    }
+}

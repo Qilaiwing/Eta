@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -5,16 +8,31 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val releaseStoreFile = System.getenv("ETA_RELEASE_STORE_FILE")
-val releaseStorePassword = System.getenv("ETA_RELEASE_STORE_PASSWORD")
-val releaseKeyAlias = System.getenv("ETA_RELEASE_KEY_ALIAS")
-val releaseKeyPassword = System.getenv("ETA_RELEASE_KEY_PASSWORD")
+// 正式版签名默认读取仓库 signing/keystore.properties（该目录下的密钥文件被 .gitignore 忽略，不会提交）。
+// CI 或临时构建仍可用 ETA_RELEASE_* 环境变量覆盖单项配置。
+val signingPropertiesFile = rootProject.layout.projectDirectory.file("signing/keystore.properties").asFile
+val signingProperties = Properties().apply {
+    if (signingPropertiesFile.isFile) {
+        signingPropertiesFile.inputStream().use { load(it) }
+    }
+}
+fun signingValue(envName: String, propertyName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: signingProperties.getProperty(propertyName)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingValue("ETA_RELEASE_STORE_FILE", "storeFile")?.let { path ->
+    val candidate = File(path)
+    if (candidate.isAbsolute) candidate else rootProject.file(path)
+}
+val releaseStorePassword = signingValue("ETA_RELEASE_STORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("ETA_RELEASE_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingValue("ETA_RELEASE_KEY_PASSWORD", "keyPassword")
 val hasReleaseSigning = listOf(
-    releaseStoreFile,
+    releaseStoreFile?.path,
     releaseStorePassword,
     releaseKeyAlias,
     releaseKeyPassword
-).all { !it.isNullOrBlank() }
+).all { !it.isNullOrBlank() } && releaseStoreFile?.isFile == true
 
 java {
     toolchain {
@@ -29,8 +47,16 @@ require(buildMetadata == null || buildMetadata.matches(Regex("[0-9A-Za-z.-]+")))
 }
 val buildMetadataSuffix = buildMetadata?.let { "+$it" }.orEmpty()
 
+// 发版时只改这里：上游版本名保持不变，日期使用 YYYYMMDD。
+val upstreamVersionName = "4.0.3"
+val releaseDate = "20261228"
+val releaseVersionCode = releaseDate.toInt() * 100
+require(releaseDate.matches(Regex("\\d{8}"))) {
+    "releaseDate 必须是 YYYYMMDD 格式"
+}
+
 android {
-    namespace = "io.github.mangi.eta"
+    namespace = "io.github.qilaiwing.eta"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -39,12 +65,13 @@ android {
     ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
-        applicationId = "io.github.mangi.eta"
+        applicationId = "io.github.qilaiwing.eta"
         minSdk = 34
         targetSdk = 37
-        // versionCode 规则：yyyyMMdd + 两位当日序号（01 起），发版时随 versionName 一起手动递增。
-        versionCode = 2026112501
-        versionName = "4.0.0"
+        // 版本名始终同步上游；每次发版只需修改 releaseDate（YYYYMMDD）。
+        // versionCode 取日期 × 100（例如 2026122800），只随日期递增，并高于旧的 YYYYMMDDNN 编码。
+        versionCode = releaseVersionCode
+        versionName = upstreamVersionName
 
         ndk {
             // 同时过滤本地与依赖 AAR 的原生库，确保 APK 仅包含 ARM64。
@@ -55,7 +82,7 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(requireNotNull(releaseStoreFile))
+                storeFile = releaseStoreFile
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
@@ -103,7 +130,7 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
-            keepDebugSymbols += setOf("**/libproot_exec.so", "**/libproot_loader.so", "**/libeta_pty.so")
+            keepDebugSymbols += setOf("**/libproot_exec.so", "**/libproot_loader.so", "**/libeta_pty.so", "**/libeta_inspect.so")
         }
         resources {
             // 合并 Xposed 模块声明，避免 release 裁剪后模块入口失效
@@ -112,6 +139,10 @@ android {
             excludes += "META-INF/*.kotlin_module"
             excludes += "META-INF/INDEX.LIST"
             excludes += "META-INF/io.netty.versions.properties"
+            // 运行期不读取的库内资源：commons-codec 的人名语音规则、仅完整 kotlin-reflect 使用的内建元数据、协程调试探针
+            excludes += "org/apache/commons/codec/language/**"
+            excludes += "kotlin/**.kotlin_builtins"
+            excludes += "DebugProbesKt.bin"
         }
     }
 
@@ -166,15 +197,16 @@ dependencies {
         implementation(libs.androidx.compose.window.size)
         implementation(libs.androidx.core.ktx)
     }
-    implementation(libs.miuix.ui)
-    implementation(libs.miuix.blur)
-    implementation(libs.miuix.glass)
-    implementation(libs.miuix.glass.icons)
-    implementation(libs.miuix.material)
-    implementation(libs.miuix.nav)
-    implementation(libs.miuix.preference)
-    implementation(libs.material.icons.extended)
+    // COUI-Kit 17.0.2（ColorOS 17 原生视觉体系）
+    implementation(libs.coui)
+    implementation(libs.coui.icons)
+    // 显式声明 Compose 基础依赖，避免依赖传递缺失。
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.runtime)
+    implementation(libs.androidx.compose.animation)
     implementation(libs.androidx.navigationevent)
+    implementation(libs.androidx.webkit)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.activity.compose)
@@ -205,4 +237,5 @@ dependencies {
     testImplementation(libs.json)
     testImplementation(libs.room.testing)
     testImplementation(libs.robolectric)
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
 }

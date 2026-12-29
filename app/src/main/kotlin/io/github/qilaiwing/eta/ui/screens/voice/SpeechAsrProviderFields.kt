@@ -1,0 +1,76 @@
+package io.github.qilaiwing.eta.ui.screens.voice
+
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
+import io.github.qilaiwing.eta.R
+import io.github.qilaiwing.eta.data.model.MimoAsrLanguage
+import io.github.qilaiwing.eta.data.model.SpeechCredentialField
+import io.github.qilaiwing.eta.ui.coui.EtaDropdownItem
+import io.github.qilaiwing.eta.ui.coui.EtaDropdownPreference
+
+@Composable
+internal fun MimoAsrConnectionSection(store: SpeechSettingsStore) {
+    val config = store.settings.mimoAsr
+    val languages = MimoAsrLanguage.entries
+    val items = languages.map { language ->
+        stringResource(
+            when (language) {
+                MimoAsrLanguage.AUTO -> R.string.speech_language_auto
+                MimoAsrLanguage.CHINESE -> R.string.speech_language_chinese
+                MimoAsrLanguage.ENGLISH -> R.string.speech_language_english
+            },
+        )
+    }
+    val onLanguageChange: (Int) -> Unit = { index ->
+        languages.getOrNull(index)?.let {
+            store.edit(store.settings.copy(mimoAsr = config.copy(language = it)))
+        }
+    }
+    SpeechApiKeyConnectionSection(
+        enabled = store.loaded && !store.saving,
+        baseUrl = config.baseUrl,
+        apiKey = store.credentials.mimoAsr,
+        onBaseUrl = { store.edit(store.settings.copy(mimoAsr = config.copy(baseUrl = it))) },
+        onApiKey = { store.credential(SpeechCredentialField.MIMO_ASR, it) },
+        note = stringResource(R.string.speech_mimo_asr_connection_note),
+    ) {
+        EtaDropdownPreference(
+            title = stringResource(R.string.speech_recognition_language),
+            items = items.map { label -> EtaDropdownItem(text = label) },
+            selectedIndex = config.language.ordinal,
+            onSelectedIndexChange = onLanguageChange,
+        )
+    }
+}
+
+@Composable
+internal fun DeepSeekAsrConnectionSection(store: SpeechSettingsStore) {
+    val config = store.settings.deepseekAsr
+    SpeechApiKeyConnectionSection(
+        enabled = store.loaded && !store.saving,
+        baseUrl = config.baseUrl,
+        apiKey = store.credentials.deepseekAsr,
+        onBaseUrl = { store.edit(store.settings.copy(deepseekAsr = config.copy(baseUrl = it))) },
+        onApiKey = { store.credential(SpeechCredentialField.DEEPSEEK_ASR, it) },
+        note = stringResource(
+            if (store.hasProviderDeepSeekKey) {
+                R.string.speech_deepseek_asr_connection_note_with_provider
+            } else {
+                R.string.speech_deepseek_asr_connection_note
+            },
+        ),
+    )
+}
+
+@Composable
+internal fun OpenAiAsrConnectionSection(store: SpeechSettingsStore) {
+    val config = store.settings.openaiAsr
+    SpeechApiKeyConnectionSection(
+        enabled = store.loaded && !store.saving,
+        baseUrl = config.baseUrl,
+        apiKey = store.credentials.openaiAsr,
+        onBaseUrl = { store.edit(store.settings.copy(openaiAsr = config.copy(baseUrl = it))) },
+        onApiKey = { store.credential(SpeechCredentialField.OPENAI_ASR, it) },
+        note = stringResource(R.string.speech_openai_asr_connection_note),
+    )
+}

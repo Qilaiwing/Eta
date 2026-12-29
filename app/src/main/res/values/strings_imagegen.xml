@@ -7,6 +7,7 @@
     <string name="imagegen_backend_doubao">Doubao (Volcengine Ark Seedream)</string>
     <string name="imagegen_backend_qwen">Qwen (Alibaba Cloud Bailian Qwen-Image)</string>
     <string name="imagegen_backend_siliconflow">SiliconFlow</string>
+    <string name="imagegen_backend_comfyui">ComfyUI (local workflow)</string>
 
     <string name="imagegen_backend_short_gemini">Gemini</string>
     <string name="imagegen_backend_short_openai">OpenAI compatible</string>
@@ -14,6 +15,7 @@
     <string name="imagegen_backend_short_doubao">Doubao Seedream</string>
     <string name="imagegen_backend_short_qwen">Qwen-Image</string>
     <string name="imagegen_backend_short_siliconflow">SiliconFlow</string>
+    <string name="imagegen_backend_short_comfyui">ComfyUI</string>
 
     <!-- Aspect ratios -->
     <string name="imagegen_aspect_ratio_auto">Auto</string>
@@ -29,11 +31,13 @@
     <string name="imagegen_resolution_1k">1K Standard</string>
     <string name="imagegen_resolution_2k">2K HD</string>
     <string name="imagegen_resolution_4k">4K Ultra HD</string>
+    <string name="imagegen_resolution_8k">8K Ultra</string>
 
     <!-- Model presets -->
     <string name="imagegen_preset_custom_model">Custom model ID</string>
     <string name="imagegen_preset_label_kolors">Kolors</string>
-    <string name="imagegen_preset_note_gemini_nano_banana_2_1">Recommended · 1K/2K/4K &amp; multi-image consistency</string>
+    <string name="imagegen_preset_note_gemini_nano_banana_3">Latest flagship · 1K–8K &amp; multi-image editing</string>
+    <string name="imagegen_preset_note_gemini_nano_banana_2_1">1K/2K/4K &amp; multi-image consistency</string>
     <string name="imagegen_preset_note_gemini_3_1_flash_lite">Ultra-fast &amp; low-cost · 1K only</string>
     <string name="imagegen_preset_note_gemini_3_1_flash">1K–4K &amp; multiple reference images</string>
     <string name="imagegen_preset_note_gemini_3_pro">Pro typography &amp; complex instruction reasoning</string>
@@ -58,7 +62,6 @@
 
     <!-- Settings screen -->
     <string name="imagegen_enable_title">Enable AI image generation</string>
-    <string name="imagegen_enable_summary">When enabled, any chat model can automatically invoke image generation and editing tools, showing generated images directly in the conversation.</string>
     <string name="imagegen_section_service">Image service</string>
     <string name="imagegen_provider_channel">Provider</string>
     <string name="imagegen_credential_source">API key source</string>
@@ -66,8 +69,6 @@
     <string name="imagegen_link_provider_no_key">%1$s (No API key)</string>
     <string name="imagegen_link_standalone">Enter standalone API key</string>
     <string name="imagegen_model_presets">Model presets</string>
-    <string name="imagegen_official_default">Official default</string>
-    <string name="imagegen_linked_provider_footer_with_url">Reusing the API key and endpoint (%2$s) from “%1$s”. To specify a different URL or region, switch “Credential source” to “Enter standalone API key”.</string>
     <string name="imagegen_linked_provider_footer">Using API key and URL from “%1$s”.</string>
     <string name="imagegen_section_connection">Connection &amp; model</string>
     <string name="imagegen_field_model_id">Model ID</string>
@@ -77,8 +78,6 @@
     <string name="imagegen_gemini_endpoint_vertex">Google Cloud Vertex AI</string>
     <string name="imagegen_field_base_url_optional">Endpoint URL (leave blank for official default)</string>
     <string name="imagegen_field_vertex_project">Vertex Project (leave blank for Express mode)</string>
-    <string name="imagegen_field_vertex_project_placeholder">Leave blank to use the official global Express endpoint</string>
-    <string name="imagegen_field_vertex_location">Vertex Location</string>
     <string name="imagegen_field_vertex_location_default">Vertex Location (default: global)</string>
     <string name="imagegen_field_openai_base_url">Base URL (OpenAI or compatible relay)</string>
     <string name="imagegen_field_xai_base_url">xAI Base URL</string>
@@ -89,24 +88,19 @@
     <string name="imagegen_field_qwen_base_url">Custom workspace domain (optional; leave blank for regional default)</string>
     <string name="imagegen_field_siliconflow_base_url">SiliconFlow Base URL</string>
     <string name="imagegen_field_api_key">API Key</string>
-    <string name="imagegen_toggle_api_key_visibility">Toggle API key visibility</string>
     <string name="imagegen_section_defaults">Default preferences</string>
     <string name="imagegen_default_aspect_ratio">Aspect ratio</string>
     <string name="imagegen_default_quality_tier">Quality</string>
     <string name="imagegen_default_resolution">Resolution</string>
     <string name="imagegen_quality_standard_auto">Standard (Auto)</string>
     <string name="imagegen_quality_high">High quality (High)</string>
-    <string name="imagegen_resolution_fixed_by_model">%1$s (fixed by model)</string>
     <string name="imagegen_doubao_watermark_title">Add AI watermark</string>
     <string name="imagegen_doubao_watermark_summary">Adds a watermark to the bottom-right corner</string>
     <string name="imagegen_qwen_prompt_extend_title">Smart prompt enhancement</string>
     <string name="imagegen_qwen_prompt_extend_summary">Automatically enriches prompt details</string>
     <string name="imagegen_qwen_watermark_title">Add Qwen-Image watermark</string>
-    <string name="imagegen_default_off">Off by default</string>
     <string name="imagegen_action_test">Test generation</string>
     <string name="imagegen_action_testing">Generating…</string>
-    <string name="imagegen_action_save_config">Save settings</string>
-    <string name="imagegen_action_saving">Saving…</string>
     <string name="imagegen_section_local_images">Local images</string>
     <string name="imagegen_open_gallery">Generated images</string>
     <string name="imagegen_gallery_summary_empty">No local images yet</string>
@@ -149,16 +143,18 @@
     <string name="imagegen_gallery_empty_title">No generated images yet</string>
     <string name="imagegen_gallery_empty_summary">Enable AI image generation and ask Eta to draw in chat to automatically save images here.</string>
     <plurals name="imagegen_gallery_header_summary">
-        <item quantity="one">%1$d image · %2$s used (tap to view, save, or share)</item>
-        <item quantity="other">%1$d images · %2$s used (tap to view, save, or share)</item>
+        <item quantity="one">%1$d image · %2$s</item>
+        <item quantity="other">%1$d images · %2$s</item>
     </plurals>
+    <string name="imagegen_disabled_footer">When enabled, Eta can generate and edit images right in chat.</string>
     <string name="imagegen_generated_image_desc">AI-generated image</string>
-    <string name="imagegen_gallery_delete_image_desc">Delete image</string>
-    <string name="imagegen_gallery_no_prompt">No prompt recorded</string>
 
     <!-- Chat message card -->
     <string name="imagegen_card_completed">Image generation completed</string>
     <string name="imagegen_card_failed">Image generation failed</string>
+    <string name="imagegen_card_title">AI image</string>
+    <string name="imagegen_card_image_count">%1$d images</string>
+    <string name="imagegen_card_cancelled">Image generation cancelled</string>
     <string name="imagegen_card_generating">Generating image</string>
     <string name="imagegen_card_generating_multiple">Generating %1$d images</string>
     <string name="imagegen_card_editing">Editing image</string>
@@ -184,7 +180,7 @@
     <string name="imagegen_error_url_invalid">Invalid endpoint URL format</string>
     <string name="imagegen_error_url_missing_scheme">Endpoint URL is missing a scheme (https://)</string>
     <string name="imagegen_error_url_missing_host">Endpoint URL is missing a valid hostname</string>
-    <string name="imagegen_error_url_https_required">Public endpoints with an API key must use HTTPS</string>
+    <string name="imagegen_error_url_https_required">Public endpoints must use HTTPS; HTTP is only allowed for localhost and private LAN addresses</string>
     <string name="imagegen_store_error_publish_failed">Failed to atomically publish generated image: %1$s</string>
     <string name="imagegen_store_error_save_local_failed">Failed to save generated image locally</string>
     <string name="imagegen_store_error_read_image_failed">Could not read image data</string>
@@ -231,4 +227,16 @@
     <string name="imagegen_http_error_summary">%1$s request failed (HTTP %2$d): %3$s</string>
     <string name="imagegen_http_error_summary_with_code">%1$s request failed (HTTP %2$d / %3$s): %4$s</string>
     <string name="imagegen_deprecation_gpt_image_1">OpenAI has retired gpt-image-1. Switch to gpt-image-2.6-flare, gpt-image-2.5-flare, or gpt-image-1.5 instead.</string>
+    <string name="imagegen_client_label_comfyui">ComfyUI</string>
+    <string name="imagegen_error_comfyui_auto_mapping_failed">Could not auto-detect the ComfyUI %1$s node. Fill in the node ID and field name under node mapping.</string>
+    <string name="imagegen_error_comfyui_empty_output">ComfyUI finished the workflow but no output node returned images</string>
+    <string name="imagegen_error_comfyui_execution_failed">ComfyUI workflow execution failed. Check node connections and the ComfyUI console logs.</string>
+    <string name="imagegen_error_comfyui_invalid_response">ComfyUI returned an unreadable response</string>
+    <string name="imagegen_error_comfyui_mapping_invalid">Invalid ComfyUI node mapping (%1$s)</string>
+    <string name="imagegen_error_comfyui_system_stats_invalid">The target did not return valid ComfyUI system info. Check the address and that ComfyUI is running.</string>
+    <string name="imagegen_error_comfyui_timeout">Timed out waiting for ComfyUI to generate the image. Check the service and try again.</string>
+    <string name="imagegen_error_comfyui_workflow_empty">Upload or paste a ComfyUI API Format workflow JSON first</string>
+    <string name="imagegen_error_comfyui_workflow_invalid">Invalid ComfyUI workflow JSON. Please paste an API Format workflow exported with “Export (API)”.</string>
+    <string name="imagegen_error_comfyui_workflow_too_large">Workflow JSON exceeds the 2 MB limit</string>
+    <string name="imagegen_error_comfyui_workflow_ui_format">This is a UI-format workflow. In ComfyUI use “Export (API)” and paste that JSON instead.</string>
 </resources>

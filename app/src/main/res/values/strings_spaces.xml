@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<resources>
+    <string name="space_title">Spaces</string>
+    <string name="space_tool_name">Spaces</string>
+    <string name="space_tool_description">Create and maintain spaces: long-lived mini apps/pages the agent builds, with persisted state.</string>
+    <string name="space_list_empty_title">No spaces yet</string>
+    <string name="space_list_empty_summary">Ask the agent to build one — a counter, checklist, dashboard or calculator. Spaces are saved here and keep their state.</string>
+    <string name="space_add_example">Add example space</string>
+    <string name="space_example_title">Example counter</string>
+    <string name="space_rename">Rename</string>
+    <string name="space_rename_hint">Space title</string>
+    <string name="space_delete_title">Delete this space?</string>
+    <string name="space_delete_message">The space and its saved state will be deleted. This cannot be undone.</string>
+    <string name="space_continue_in_chat">Continue in chat</string>
+    <string name="space_fullscreen">Fullscreen</string>
+    <string name="space_exit_fullscreen">Exit fullscreen</string>
+    <string name="space_continue_prompt">Please update my space “%1$s” (space_id: %2$s): </string>
+    <string name="space_not_found">This space no longer exists.</string>
+    <string name="space_deleted">Space deleted</string>
+    <string name="space_updated_label">Updated %1$s</string>
+    <string name="space_external_link_title">Open external link?</string>
+    <string name="space_external_link_message">This space wants to open the following link in your browser:\n%1$s</string>
+    <string name="space_external_link_open">Open</string>
+    <string name="space_link_blocked">This link type is blocked inside spaces.</string>
+    <string name="space_no_browser">No browser available to open this link.</string>
+    <string name="space_webview_restarted">Space view restarted after a rendering error.</string>
+    <string name="space_state_save_failed">Failed to save space state.</string>
+    <string name="space_load_error">This space failed to load.</string>
+    <string name="space_retry">Retry</string>
+    <string name="trace_arg_space_create">Create space</string>
+    <string name="trace_arg_space_update">Update space</string>
+    <string name="trace_arg_space_list">List spaces</string>
+    <string name="trace_arg_space_get">Read space</string>
+    <string name="trace_res_space_done">Space saved</string>
+    <string name="space_card_created">Space created · tap to open</string>
+    <string name="space_card_updated">Space updated · tap to open</string>
+    <string name="space_card_open">Tap to open space</string>
+    <string name="space_card_list">%1$d spaces</string>
+    <string name="space_card_failed">Space action failed</string>
+</resources>
